@@ -526,10 +526,23 @@ export default function MobileFriendlyDashboard() {
     if (data) setSuppliers(data.map((r: any) => r.supplier));
   }
 
+  // PostgREST caps each response at 1,000 rows, so page through large reports
+  async function rpcAll(fn: string, params: Record<string, any>) {
+    const PAGE = 1000;
+    let all: any[] = [];
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await supabase.rpc(fn, params).range(from, from + PAGE - 1);
+      if (error) return { data: null, error };
+      all = all.concat(data || []);
+      if (!data || data.length < PAGE) break;
+    }
+    return { data: all, error: null };
+  }
+
   async function fetchSupplierReport() {
     setSupplierLoading(true);
     setSupplierError(null);
-    const { data, error } = await supabase.rpc('get_supplier_report', {
+    const { data, error } = await rpcAll('get_supplier_report', {
       start_date: startDate,
       end_date: endDate,
       supplier_param: supplierFilter === 'all' ? null : supplierFilter,
@@ -543,7 +556,7 @@ export default function MobileFriendlyDashboard() {
   async function fetchCostTree() {
     setTreeLoading(true);
     setTreeError(null);
-    const { data, error } = await supabase.rpc('get_supplier_report', {
+    const { data, error } = await rpcAll('get_supplier_report', {
       start_date: startDate,
       end_date: endDate,
       supplier_param: null,
@@ -558,7 +571,7 @@ export default function MobileFriendlyDashboard() {
   async function fetchOtherIncomeTree() {
     setOtherIncomeTreeLoading(true);
     setOtherIncomeTreeError(null);
-    const { data, error } = await supabase.rpc('get_other_income_report', {
+    const { data, error } = await rpcAll('get_other_income_report', {
       start_date: startDate,
       end_date: endDate,
       branch_id_param: branchId === 'all' ? null : parseInt(branchId)
