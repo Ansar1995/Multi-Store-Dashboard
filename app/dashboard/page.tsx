@@ -22,7 +22,8 @@ const INCLUDE_REFIT_BUDGET_KEY = 'msd_include_refit_budget';
 // ON in Settings, so its absence means "off" (the default).
 const INCLUDE_OTHER_INCOME_KEY = 'msd_include_other_income';
 
-// Stock-adjusted margins: defaults to OFF (key only ever written as "true").
+// Stock-adjusted margins: defaults to ON. Only an explicit "false" previously
+// saved (by switching it off in Settings) turns it off.
 const INCLUDE_STOCK_KEY = 'msd_include_stock_margin';
 
 type Tab = 'overview' | 'wages' | 'budget' | 'suppliers' | 'tree' | 'projections' | 'other_income' | 'vat_return' | 'stock';
@@ -39,7 +40,7 @@ const DEFAULT_STOCK_DEPTS = [
 //   Sales Value -> Retail (inc VAT), Sales VAT -> Retail VAT.
 // If the report's filter line ("To Date:31/10/26 ...") is copied too, it sets the stock date.
 function parseEposStockPaste(text: string) {
-  const rows: { shop: string; dept: string; cost: number; costVat: number; retail: number; retailVat: number }[] = [];
+  let rows: { shop: string; dept: string; cost: number; costVat: number; retail: number; retailVat: number }[] = [];
   let date: string | null = null;
   const dm = text.match(/To Date:\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4})/i);
   if (dm) {
@@ -68,6 +69,36 @@ function parseEposStockPaste(text: string) {
         costVat: num(cells[3]), cost: num(cells[4]), retail: num(cells[7]), retailVat: num(cells[8]),
       });
     }
+  }
+  // Fallback: the clipboard sometimes flattens the whole report onto one line
+  // (no tabs / line breaks) and may leave out the Shop No column. Read it as a
+  // stream of words: [shop no] <dept code> <dept name...> yes|no then 7 numbers
+  // (Quantity, Cost VAT, Cost, NRV, Value, Sales Value, Sales VAT).
+  {
+    const tokRows: typeof rows = [];
+    const t = text.split(/\s+/).filter(Boolean);
+    const isNum = (v: string) => /^-?[\d,]*\.?\d+$/.test(v);
+    let lastEnd = 0;
+    let i = 0;
+    while (i < t.length) {
+      if (/^\d{1,5}$/.test(t[i]) && i + 1 < t.length && /^[A-Za-z]/.test(t[i + 1])) {
+        let j = -1;
+        for (let k = i + 2; k <= Math.min(i + 8, t.length - 1); k++) {
+          if (/^(yes|no)$/i.test(t[k])) { j = k; break; }
+          if (isNum(t[k])) break;
+        }
+        if (j > 0 && j + 7 < t.length && t.slice(j + 1, j + 8).every(isNum)) {
+          const n = t.slice(j + 1, j + 8).map(num);
+          const shop = i > 0 && i - 1 >= lastEnd && /^\d{5,6}$/.test(t[i - 1]) ? t[i - 1] : '';
+          tokRows.push({ shop, dept: t.slice(i, j).join(' '), costVat: n[1], cost: n[2], retail: n[5], retailVat: n[6] });
+          i = j + 8;
+          lastEnd = i;
+          continue;
+        }
+      }
+      i++;
+    }
+    if (tokRows.length > rows.length) rows = tokRows;
   }
   return { rows, date };
 }
@@ -474,7 +505,7 @@ export default function MobileFriendlyDashboard() {
   // display/visibility one, since the number itself is now shown on its
   // own "Other Income" tab regardless of this setting.
   const [includeOtherIncome, setIncludeOtherIncome] = useState(false);
-  const [includeStock, setIncludeStock] = useState(false);
+  const [includeStock, setIncludeStock] = useState(true);
 
   // Net Profit is restricted to Master/Admin. Force it off once we know
   // the signed-in user's role isn't allowed to see it -- this also covers
@@ -518,7 +549,7 @@ export default function MobileFriendlyDashboard() {
   const [stockStore, setStockStore] = useState<string>('');
   const [stockForm, setStockForm] = useState<Record<string, Record<string, StockFields>>>({});
   const [stockPaste, setStockPaste] = useState<string>('');
-  const [stockPasteMsg, setStockPasteMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [stockPasteMsg, setStockPasteMsg] = useState<{ ok: boolean; warn?: boolean; text: string } | null>(null);
   const [stockExpanded, setStockExpanded] = useState<Record<string, boolean>>({});
   const [stockCover, setStockCover] = useState<Record<string, number>>({});
   const [stockLatestWeek, setStockLatestWeek] = useState<Record<string, { turnover: number; start: string; end: string }>>({});
@@ -895,7 +926,7 @@ export default function MobileFriendlyDashboard() {
         ok: false,
         text:
           `Couldn't find any stock rows in what you pasted (${lines.length} line${lines.length === 1 ? '' : 's'} received). ` +
-          'Copy the data rows from the EPOS stock report (the lines starting with the shop number, e.g. 60403 1001 GROCERY …) and paste them again.',
+          'Copy the data rows from the EPOS stock report (each row has a department such as 1001 GROCERY, then yes/no, then the figures) and paste them again.',
       });
       return;
     }
@@ -939,11 +970,12 @@ export default function MobileFriendlyDashboard() {
     if (touched.size > 0) setStockStore(Array.from(touched)[0]);
     setStockPasteMsg({
       ok: true,
+      warn: noShop > 0 || !date,
       text:
-        `✓ Read ${used} category rows for ${Array.from(touched).join(', ')} as at ${useDate}` +
-        (date ? ' (date taken from the report)' : ' (no date in what you pasted — check the Stock date above)') +
-        (noShop > 0 ? `; no shop number was pasted so the figures went to ${fallbackStore}` : '') +
-        '. Check the grid below, then press Save stock.' +
+        `✓ Read ${used} category rows for ${Array.from(touched).join(', ')} as at ${useDate}.` +
+        (date ? '' : ` ⚠ No date was in what you pasted, so check the Stock date above is the day the stock was counted.`) +
+        (noShop > 0 ? ` ⚠ No shop number was pasted, so these went under ${fallbackStore} — if that's the wrong store, use "Clear this store's entries", pick the right store in the Store box and paste again.` : '') +
+        ' Check the grid below, then press Save stock.' +
         (unknown.size ? ` Skipped unknown shop number${unknown.size === 1 ? '' : 's'}: ${Array.from(unknown).join(', ')}.` : ''),
     });
     setStockMsg(null);
@@ -1056,7 +1088,7 @@ export default function MobileFriendlyDashboard() {
 
   useEffect(() => {
     const saved = typeof window !== 'undefined' ? localStorage.getItem(INCLUDE_STOCK_KEY) : null;
-    if (saved === 'true') setIncludeStock(true);
+    if (saved === 'false') setIncludeStock(false);
   }, []);
 
   function toggleIncludeStock() {
@@ -1639,9 +1671,8 @@ export default function MobileFriendlyDashboard() {
                 Stock-adjusted margins
               </label>
               <p className="text-xs text-gray-500 mb-2">
-                Off by default: Gross Profit is sales minus the purchases booked to Cost of Sales. Turn this on to
-                use Sales − (Opening stock + Purchases − Closing stock) instead, using the stock counts entered on the
-                Stock Value tab (at Cost, ex VAT). Between counts the last count carries forward, so a period only
+                On by default. Gross Profit uses Sales − (Opening stock + Purchases − Closing stock), using the stock counts entered on the
+                Stock Value tab (at Cost, ex VAT). Turn it off to go back to sales minus the purchases booked to Cost of Sales only. Between counts the last count carries forward, so a period only
                 changes when a newer count falls inside it. Net Profit moves by the same amount. Applies to the
                 Overview and Projections total views (not the weekly views). Restricted to Master/Admin accounts.
               </p>
@@ -1797,6 +1828,7 @@ export default function MobileFriendlyDashboard() {
                     const adj = reportData.reduce((a: number, r: any) => a + Number(r.stock_adjustment || 0), 0);
                     const n = reportData.reduce((a: number, r: any) => a + Number(r.stock_stores_adjusted || 0), 0);
                     const t = reportData.reduce((a: number, r: any) => a + Number(r.stock_stores_total || 0), 0);
+                    if (n === 0) return '📦 Stock-adjusted margins are on, but no store has a stock count at both ends of this period, so nothing has been adjusted.';
                     return `📦 Stock-adjusted margins on: ${adj >= 0 ? '+' : ''}${formatGBP(adj)} stock movement applied to Gross Profit and Net Profit (${n} of ${t} stores had a stock count at both ends of this period; the rest are unadjusted).`;
                   })()}
             </div>
@@ -2613,7 +2645,7 @@ export default function MobileFriendlyDashboard() {
                       📋 Read pasted report
                     </button>
                     {stockPasteMsg && (
-                      <div className={`mt-2 p-3 rounded-lg text-sm border ${stockPasteMsg.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'}`}>
+                      <div className={`mt-2 p-3 rounded-lg text-sm border ${stockPasteMsg.ok ? (stockPasteMsg.warn ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-green-50 border-green-200 text-green-800') : 'bg-red-50 border-red-200 text-red-700'}`}>
                         {stockPasteMsg.text}
                       </div>
                     )}
@@ -2633,6 +2665,17 @@ export default function MobileFriendlyDashboard() {
                         })}
                       </select>
                     </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const store = stockStore || (stockStores[0]?.name ?? '');
+                        setStockForm((prev) => { const n = { ...prev }; delete n[store]; return n; });
+                        setStockPasteMsg(null);
+                      }}
+                      className="text-xs text-gray-600 hover:text-gray-900 underline pb-2.5"
+                    >
+                      Clear this store&apos;s entries
+                    </button>
                   </div>
 
                   {(() => {
