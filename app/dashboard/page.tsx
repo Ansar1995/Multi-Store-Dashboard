@@ -22,7 +22,45 @@ const INCLUDE_REFIT_BUDGET_KEY = 'msd_include_refit_budget';
 // ON in Settings, so its absence means "off" (the default).
 const INCLUDE_OTHER_INCOME_KEY = 'msd_include_other_income';
 
-type Tab = 'overview' | 'wages' | 'budget' | 'suppliers' | 'tree' | 'projections' | 'other_income' | 'vat_return';
+// Stock-adjusted margins: defaults to OFF (key only ever written as "true").
+const INCLUDE_STOCK_KEY = 'msd_include_stock_margin';
+
+type Tab = 'overview' | 'wages' | 'budget' | 'suppliers' | 'tree' | 'projections' | 'other_income' | 'vat_return' | 'stock';
+
+// EPOS stock departments, in the order they appear on the EPOS stock report.
+const DEFAULT_STOCK_DEPTS = [
+  '1001 GROCERY', '1002 NON-FOOD', '1003 CONFECTIONERY', '1004 TOILETRIES', '1005 LICENSED',
+  '1006 CIGARETTES', '2001 FREEZE', '3001 CHILL', '41 IN STORE BAKERY', '42 NON SCANS', '43 EURO FRUIT & VEG',
+];
+
+// Reads rows copied from the EPOS stock report (Shop No, Department, Weighed,
+// Quantity, Cost VAT, Cost, NRV, Value, Sales Value, Sales VAT):
+//   Cost -> Cost (ex VAT), Cost VAT -> Cost VAT,
+//   Sales Value -> Retail (inc VAT), Sales VAT -> Retail VAT.
+// If the report's filter line ("To Date:31/10/26 ...") is copied too, it sets the stock date.
+function parseEposStockPaste(text: string) {
+  const rows: { shop: string; dept: string; cost: number; costVat: number; retail: number; retailVat: number }[] = [];
+  let date: string | null = null;
+  const dm = text.match(/To Date:\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4})/i);
+  if (dm) {
+    const y = dm[3].length === 2 ? `20${dm[3]}` : dm[3];
+    date = `${y}-${dm[2].padStart(2, '0')}-${dm[1].padStart(2, '0')}`;
+  }
+  const num = (v: string) => {
+    const x = parseFloat(String(v).replace(/[£,]/g, ''));
+    return Number.isNaN(x) ? 0 : x;
+  };
+  for (const line of text.split(/\r?\n/)) {
+    let cells = line.split('\t').map((c) => c.trim());
+    if (cells.length < 10) cells = line.trim().split(/\s{2,}/).map((c) => c.trim());
+    if (cells.length < 10 || !/^\d{4,6}$/.test(cells[0])) continue;
+    rows.push({
+      shop: cells[0], dept: cells[1],
+      costVat: num(cells[4]), cost: num(cells[5]), retail: num(cells[8]), retailVat: num(cells[9]),
+    });
+  }
+  return { rows, date };
+}
 
 type CostTreeNode = {
   total: number;
@@ -426,6 +464,7 @@ export default function MobileFriendlyDashboard() {
   // display/visibility one, since the number itself is now shown on its
   // own "Other Income" tab regardless of this setting.
   const [includeOtherIncome, setIncludeOtherIncome] = useState(false);
+  const [includeStock, setIncludeStock] = useState(false);
 
   // Net Profit is restricted to Master/Admin. Force it off once we know
   // the signed-in user's role isn't allowed to see it -- this also covers
@@ -448,10 +487,32 @@ export default function MobileFriendlyDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.loading, auth.canSeeOtherIncomeToggle]);
 
+  // Stock-adjusted margins are Master/Admin only, like Net Profit.
+  useEffect(() => {
+    if (!auth.loading && !auth.isFullAccess && includeStock) setIncludeStock(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.loading, auth.isFullAccess]);
+
   // --- Wages detail (filter by month / store / hours worked) -- wages are
   // paid monthly (one entry per store per calendar month, dated at
   // month-end), so this is grouped by month, not fiscal week -----------
   const [wagesData, setWagesData] = useState<any[]>([]);
+
+  // Stock Value tab: periodic stock counts per store and EPOS department
+  // (Cost, Cost VAT, Retail, Retail VAT)
+  type StockFields = { cost: string; cost_vat: string; retail: string; retail_vat: string };
+  const [stockRows, setStockRows] = useState<any[]>([]);
+  const [stockLoading, setStockLoading] = useState(false);
+  const [stockError, setStockError] = useState<string | null>(null);
+  const [stockDate, setStockDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [stockStore, setStockStore] = useState<string>('');
+  const [stockForm, setStockForm] = useState<Record<string, Record<string, StockFields>>>({});
+  const [stockPaste, setStockPaste] = useState<string>('');
+  const [stockExpanded, setStockExpanded] = useState<Record<string, boolean>>({});
+  const [stockCover, setStockCover] = useState<Record<string, number>>({});
+  const [stockLatestWeek, setStockLatestWeek] = useState<Record<string, { turnover: number; start: string; end: string }>>({});
+  const [stockSaving, setStockSaving] = useState(false);
+  const [stockMsg, setStockMsg] = useState<string | null>(null);
   const [wagesLoading, setWagesLoading] = useState(false);
   const [wagesError, setWagesError] = useState<string | null>(null);
 
@@ -603,7 +664,7 @@ export default function MobileFriendlyDashboard() {
     // The actual Supabase table is "Stores" (Store_code / Store_Name), not
     // "branches" -- aliasing Store_Name to "name" here keeps the rest of
     // this component (which expects { id, name }) unchanged.
-    const { data } = await supabase.from('Stores').select('id, name:Store_Name');
+    const { data } = await supabase.from('Stores').select('id, name:Store_Name, code:Store_code');
     if (!data) return;
     // Area Managers / Store Managers only see their assigned stores.
     // (UI-level filter -- the real enforcement happens server-side once
@@ -624,7 +685,8 @@ export default function MobileFriendlyDashboard() {
       branch_id_param: branchId === 'all' ? null : parseInt(branchId),
       include_projected_param: includeProjected,
       include_refit_budget_param: includeRefitBudget,
-      include_other_income_param: includeOtherIncome
+      include_other_income_param: includeOtherIncome,
+      include_stock_param: includeStock
     });
     if (error) setErrorMsg(error.message);
     else if (data) setReportData(data);
@@ -715,7 +777,8 @@ export default function MobileFriendlyDashboard() {
     const { data, error } = await supabase.rpc('get_projections_report', {
       start_date: startDate,
       end_date: endDate,
-      branch_id_param: branchId === 'all' ? null : parseInt(branchId)
+      branch_id_param: branchId === 'all' ? null : parseInt(branchId),
+      include_stock_param: includeStock
     });
     if (error) setProjectionsError(error.message);
     else if (data) setProjectionsData(data);
@@ -758,6 +821,138 @@ export default function MobileFriendlyDashboard() {
     if (error) setBudgetError(error.message);
     else if (data) setBudgetStatus(data);
     setBudgetLoading(false);
+  }
+
+  // Saved rows for one date -> the editable entry grid (strings for the inputs).
+  function buildStockForm(date: string, rows: any[]) {
+    const form: Record<string, Record<string, StockFields>> = {};
+    for (const r of rows) {
+      if (r.stock_date !== date) continue;
+      if (!form[r.store_name]) form[r.store_name] = {};
+      form[r.store_name][r.department] = {
+        cost: String(r.cost ?? ''), cost_vat: String(r.cost_vat ?? ''),
+        retail: String(r.retail ?? ''), retail_vat: String(r.retail_vat ?? ''),
+      };
+    }
+    return form;
+  }
+
+  async function loadStock(dateForForm?: string) {
+    setStockLoading(true);
+    setStockError(null);
+    const { data, error } = await supabase
+      .from('stock_value')
+      .select('*')
+      .order('stock_date', { ascending: false })
+      .range(0, 4999);
+    if (error) setStockError(error.message);
+    else if (data) {
+      setStockRows(data);
+      setStockForm(buildStockForm(dateForForm || stockDate, data));
+    }
+    // Weekly turnover (net sales ex VAT) used for "weeks stock in hand":
+    //  - per stock count: the last complete week up to that count's date
+    //  - per store: the latest complete week of sales
+    const { data: cover } = await supabase.rpc('get_stock_cover');
+    if (cover) {
+      const m: Record<string, number> = {};
+      for (const c of cover) m[`${c.store_name}|${c.stock_date}`] = Number(c.week_turnover || 0);
+      setStockCover(m);
+    }
+    const { data: lw } = await supabase.rpc('get_latest_weekly_turnover');
+    if (lw) {
+      const m: Record<string, { turnover: number; start: string; end: string }> = {};
+      for (const c of lw) m[c.store_name] = { turnover: Number(c.week_turnover || 0), start: c.week_start, end: c.week_end };
+      setStockLatestWeek(m);
+    }
+    setStockLoading(false);
+  }
+
+  function changeStockDate(value: string) {
+    setStockDate(value);
+    setStockForm(buildStockForm(value, stockRows));
+    setStockMsg(null);
+  }
+
+  // Fill the entry grid from rows pasted out of the EPOS stock report.
+  function applyStockPaste() {
+    const { rows, date } = parseEposStockPaste(stockPaste);
+    if (rows.length === 0) {
+      setStockMsg("Couldn't find any stock rows in what you pasted. Copy the rows from the EPOS stock report (Shop No through Sales VAT) and paste them here.");
+      return;
+    }
+    const useDate = date || stockDate;
+    const base = date && date !== stockDate ? buildStockForm(date, stockRows) : stockForm;
+    const next: Record<string, Record<string, StockFields>> = {};
+    Object.keys(base).forEach((k) => { next[k] = { ...base[k] }; });
+    const unknown = new Set<string>();
+    const touched = new Set<string>();
+    let used = 0;
+    for (const r of rows) {
+      const store = branches.find((b: any) => String(b.code).trim() === r.shop);
+      if (!store) { unknown.add(r.shop); continue; }
+      if (!next[store.name]) next[store.name] = {};
+      next[store.name][r.dept] = {
+        cost: r.cost.toFixed(2), cost_vat: r.costVat.toFixed(2),
+        retail: r.retail.toFixed(2), retail_vat: r.retailVat.toFixed(2),
+      };
+      touched.add(store.name);
+      used++;
+    }
+    setStockDate(useDate);
+    setStockForm(next);
+    if (touched.size > 0) setStockStore(Array.from(touched)[0]);
+    setStockPaste('');
+    setStockMsg(
+      `Read ${used} category rows for ${touched.size} store${touched.size === 1 ? '' : 's'} (${Array.from(touched).join(', ') || 'none'}) as at ${useDate}. ` +
+      'Check them, then press Save stock.' +
+      (unknown.size ? ` Skipped unknown shop number${unknown.size === 1 ? '' : 's'}: ${Array.from(unknown).join(', ')}.` : '')
+    );
+  }
+
+  async function saveStock() {
+    const toNum = (v: string) => parseFloat(String(v).replace(/,/g, ''));
+    if (!stockDate) { setStockMsg('Please choose the date the stock was counted.'); return; }
+    const out: any[] = [];
+    Object.keys(stockForm).forEach((store) => {
+      Object.keys(stockForm[store]).forEach((dept) => {
+        const f = stockForm[store][dept];
+        if (!f || (f.cost === '' && f.cost_vat === '' && f.retail === '' && f.retail_vat === '')) return;
+        out.push({
+          store_name: store,
+          stock_date: stockDate,
+          department: dept,
+          cost: f.cost === '' ? 0 : toNum(f.cost),
+          cost_vat: f.cost_vat === '' ? 0 : toNum(f.cost_vat),
+          retail: f.retail === '' ? 0 : toNum(f.retail),
+          retail_vat: f.retail_vat === '' ? 0 : toNum(f.retail_vat),
+          updated_at: new Date().toISOString(),
+        });
+      });
+    });
+    if (out.length === 0) { setStockMsg('Enter some figures first.'); return; }
+    if (out.some((r) => [r.cost, r.cost_vat, r.retail, r.retail_vat].some((n) => Number.isNaN(n)))) {
+      setStockMsg('One of the figures is not a valid number.');
+      return;
+    }
+    setStockSaving(true);
+    setStockMsg(null);
+    const { error } = await supabase.from('stock_value').upsert(out, { onConflict: 'store_name,stock_date,department' });
+    if (error) {
+      setStockMsg(`Failed to save: ${error.message}`);
+    } else {
+      const storeCount = new Set(out.map((r) => r.store_name)).size;
+      setStockMsg(`Saved ${out.length} category figures for ${storeCount} store${storeCount === 1 ? '' : 's'} as at ${stockDate}.`);
+      await loadStock(stockDate);
+    }
+    setStockSaving(false);
+  }
+
+  async function deleteStockSnapshot(store: string, date: string) {
+    if (!window.confirm(`Delete all of ${store}'s stock figures dated ${date}?`)) return;
+    const { error } = await supabase.from('stock_value').delete().eq('store_name', store).eq('stock_date', date);
+    if (error) setStockMsg(`Failed to delete: ${error.message}`);
+    else await loadStock();
   }
 
   async function saveBudget() {
@@ -820,6 +1015,17 @@ export default function MobileFriendlyDashboard() {
     if (saved === 'true') setIncludeOtherIncome(true);
   }, []);
 
+  useEffect(() => {
+    const saved = typeof window !== 'undefined' ? localStorage.getItem(INCLUDE_STOCK_KEY) : null;
+    if (saved === 'true') setIncludeStock(true);
+  }, []);
+
+  function toggleIncludeStock() {
+    const next = !includeStock;
+    setIncludeStock(next);
+    localStorage.setItem(INCLUDE_STOCK_KEY, String(next));
+  }
+
   function toggleIncludeOtherIncome() {
     const next = !includeOtherIncome;
     setIncludeOtherIncome(next);
@@ -830,17 +1036,22 @@ export default function MobileFriendlyDashboard() {
     if (tab !== 'overview') return;
     if (viewMode === 'weekly') fetchWeeklyReport();
     else fetchReport();
-  }, [tab, startDate, endDate, branchId, viewMode, includeProjected, includeRefitBudget, includeOtherIncome]);
+  }, [tab, startDate, endDate, branchId, viewMode, includeProjected, includeRefitBudget, includeOtherIncome, includeStock]);
 
   useEffect(() => {
     if (tab === 'wages') fetchWagesDetail();
   }, [tab, startDate, endDate, branchId]);
 
   useEffect(() => {
+    if (tab === 'stock') loadStock();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+
+  useEffect(() => {
     if (tab !== 'projections') return;
     if (projectionsViewMode === 'weekly') fetchProjectionsWeeklyReport();
     else fetchProjectionsReport();
-  }, [tab, startDate, endDate, branchId, projectionsViewMode]);
+  }, [tab, startDate, endDate, branchId, projectionsViewMode, includeStock]);
 
   useEffect(() => {
     if (tab === 'budget') fetchBudgetStatus();
@@ -936,9 +1147,113 @@ export default function MobileFriendlyDashboard() {
   const formatMonthLabel = (isoDate: string) =>
     new Date(isoDate + 'T00:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
 
+  const formatPct = (v: any) => (v == null || v === '' ? '—' : `${Number(v).toFixed(1)}%`);
+
+  // Stores that hold stock (Central Costs doesn't).
+  const stockStores = useMemo(
+    () => branches.filter((b: any) => String(b.name).trim() !== 'Central Costs'),
+    [branches]
+  );
+
+  // Margin on the shelf = (retail ex VAT - cost) / retail ex VAT, where
+  // retail ex VAT = Retail - Retail VAT.
+  const stockMargin = (r: any) => {
+    const retailEx = Number(r.retail || 0) - Number(r.retail_vat || 0);
+    return retailEx > 0 ? ((retailEx - Number(r.cost || 0)) / retailEx) * 100 : null;
+  };
+
+  // Weeks stock in hand = stock at retail ex VAT (Retail - Retail VAT) divided
+  // by the store's weekly turnover (net sales ex VAT).
+  const stockWeeks = (r: any) => {
+    const retailEx = Number(r.retail || 0) - Number(r.retail_vat || 0);
+    const t = Number(r.turnover || 0);
+    return t > 0 ? retailEx / t : null;
+  };
+  const formatWeeks = (w: number | null) => (w == null ? '—' : `${w.toFixed(1)} wks`);
+
+  const formatDateGB = (iso: string) =>
+    new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+
+  // One snapshot = one store's count on one date, totalled across departments,
+  // with the departments kept as `items` and the cost change vs that store's
+  // previous count.
+  const stockSnapshots = useMemo(() => {
+    const m = new Map<string, any>();
+    for (const r of stockRows) {
+      const key = `${r.store_name}|${r.stock_date}`;
+      let snap = m.get(key);
+      if (!snap) {
+        snap = { key, store_name: r.store_name, stock_date: r.stock_date, cost: 0, cost_vat: 0, retail: 0, retail_vat: 0, turnover: stockCover[key] ?? null, items: [] as any[], cost_change: null };
+        m.set(key, snap);
+      }
+      snap.cost += Number(r.cost || 0);
+      snap.cost_vat += Number(r.cost_vat || 0);
+      snap.retail += Number(r.retail || 0);
+      snap.retail_vat += Number(r.retail_vat || 0);
+      snap.items.push(r);
+    }
+    const list = Array.from(m.values());
+    const byStore = new Map<string, any[]>();
+    for (const x of list) {
+      if (!byStore.has(x.store_name)) byStore.set(x.store_name, []);
+      byStore.get(x.store_name)!.push(x);
+    }
+    byStore.forEach((arr) => {
+      arr.sort((a, b) => (a.stock_date < b.stock_date ? -1 : 1));
+      arr.forEach((x, i) => { x.cost_change = i === 0 ? null : x.cost - arr[i - 1].cost; });
+    });
+    return list;
+  }, [stockRows, stockCover]);
+
+  const stockLatest = useMemo(() => {
+    const latest = new Map<string, any>();
+    for (const x of stockSnapshots) {
+      const cur = latest.get(x.store_name);
+      if (!cur || x.stock_date > cur.stock_date) latest.set(x.store_name, x);
+    }
+    return Array.from(latest.values()).sort((a, b) => String(a.store_name).localeCompare(String(b.store_name)));
+  }, [stockSnapshots]);
+
+  // Latest stock per store measured against each store's latest complete week of sales.
+  const stockLatestView = useMemo(
+    () =>
+      stockLatest.map((r: any) => ({
+        ...r,
+        turnover: stockLatestWeek[r.store_name]?.turnover ?? null,
+        week_start: stockLatestWeek[r.store_name]?.start ?? null,
+        week_end: stockLatestWeek[r.store_name]?.end ?? null,
+      })),
+    [stockLatest, stockLatestWeek]
+  );
+
+  const stockHistory = useMemo(
+    () =>
+      [...stockSnapshots].sort((a, b) =>
+        a.stock_date === b.stock_date ? String(a.store_name).localeCompare(String(b.store_name)) : a.stock_date < b.stock_date ? 1 : -1
+      ),
+    [stockSnapshots]
+  );
+
+  // Department rows in the entry grid: the standard EPOS departments plus any
+  // others that have turned up in saved or pasted data.
+  const stockDepts = useMemo(() => {
+    const extra = new Set<string>();
+    for (const r of stockRows) if (r.department && !DEFAULT_STOCK_DEPTS.includes(r.department)) extra.add(r.department);
+    Object.values(stockForm).forEach((st) =>
+      Object.keys(st).forEach((d) => { if (!DEFAULT_STOCK_DEPTS.includes(d)) extra.add(d); })
+    );
+    return [...DEFAULT_STOCK_DEPTS, ...Array.from(extra).sort()];
+  }, [stockRows, stockForm]);
+
+  const selectedBranchName = useMemo(() => {
+    if (branchId === 'all') return null;
+    const b = branches.find((x: any) => String(x.id) === String(branchId));
+    return b ? b.name : null;
+  }, [branchId, branches]);
+
   const downloadWagesCSV = () => {
     if (wagesData.length === 0) return;
-    const headers = ['Month', 'Store', 'Day Hours', 'Night Hours', 'Hol Hours', 'Total Hours', 'Wages Cost', 'NI Cost', 'Pension Cost', 'Total Wage Cost'];
+    const headers = ['Month', 'Store', 'Day Hours', 'Night Hours', 'Hol Hours', 'Total Hours', 'Wages Cost', 'NI Cost', 'Pension Cost', 'Total Wage Cost', 'Turnover (month)', 'Wage % of Turnover'];
     const csvRows = [headers.join(',')];
     for (const row of wagesData) {
       csvRows.push([
@@ -946,6 +1261,7 @@ export default function MobileFriendlyDashboard() {
         `"${String(row.branch_name).replace(/"/g, '""')}"`,
         row.day_hours, row.night_hours, row.hol_hours, row.total_hours,
         row.wages_cost, row.ni_cost, row.pension_cost, row.total_wage_cost,
+        row.turnover, row.wage_pct_of_turnover ?? '',
       ].join(','));
     }
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -962,7 +1278,7 @@ export default function MobileFriendlyDashboard() {
   const downloadProjectionsCSV = () => {
     const activeData = projectionsViewMode === 'weekly' ? projectionsWeeklyData : projectionsData;
     if (activeData.length === 0) return;
-    const headers = [projectionsViewMode === 'weekly' ? 'Week' : 'Store', 'Projected Turnover', 'Actual Sales', 'Sales Variance', 'Sales Variance %', 'Projected GP %', 'Actual GP %', 'GP Variance', 'Projected Waste %', 'Projected Waste £', 'Actual Waste £', 'Actual Waste %', 'Waste Variance %'];
+    const headers = [projectionsViewMode === 'weekly' ? 'Week' : 'Store', 'Projected Turnover', 'Actual Sales', 'Sales Variance', 'Sales Variance %', 'Projected GP %', 'Actual GP %', 'GP Variance', 'Projected Waste %', 'Projected Waste £', 'Actual Waste £', 'Actual Waste %', 'Waste Variance %', 'Actual Wage %'];
     const csvRows = [headers.join(',')];
     for (const row of activeData) {
       const label = projectionsViewMode === 'weekly' ? `${row.week_start} to ${row.week_end}` : row.branch_name;
@@ -970,7 +1286,7 @@ export default function MobileFriendlyDashboard() {
         `"${String(label).replace(/"/g, '""')}"`,
         row.projected_turnover, row.actual_sales, row.sales_variance, row.sales_variance_pct,
         row.projected_gp_pct, row.actual_gp_pct, row.gp_variance_pct, row.projected_waste_pct,
-        row.projected_waste_value, row.actual_waste_value, row.actual_waste_pct, row.waste_variance_pct,
+        row.projected_waste_value, row.actual_waste_value, row.actual_waste_pct, row.waste_variance_pct, row.actual_wage_pct ?? '',
       ].join(','));
     }
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -1030,8 +1346,9 @@ export default function MobileFriendlyDashboard() {
         niCost: acc.niCost + Number(r.ni_cost || 0),
         pensionCost: acc.pensionCost + Number(r.pension_cost || 0),
         totalWageCost: acc.totalWageCost + Number(r.total_wage_cost || 0),
+        turnover: acc.turnover + (Number(r.total_wage_cost || 0) > 0 ? Number(r.turnover || 0) : 0),
       }),
-      { dayHours: 0, nightHours: 0, holHours: 0, totalHours: 0, wagesCost: 0, niCost: 0, pensionCost: 0, totalWageCost: 0 }
+      { dayHours: 0, nightHours: 0, holHours: 0, totalHours: 0, wagesCost: 0, niCost: 0, pensionCost: 0, totalWageCost: 0, turnover: 0 }
     );
   }, [wagesData]);
 
@@ -1159,6 +1476,7 @@ export default function MobileFriendlyDashboard() {
               ['overview', '📈 Overview'],
               ['projections', '🔮 Projections'],
               ['wages', '🧾 Wages & Hours'],
+              ['stock', '📦 Stock Value'],
               ['budget', '🎯 Hours Budget'],
               ['suppliers', '🚚 Suppliers'],
               ['tree', '🌳 Cost Tree'],
@@ -1271,6 +1589,35 @@ export default function MobileFriendlyDashboard() {
                 </button>
                 <span className="text-sm font-medium text-gray-700">
                   {includeOtherIncome ? 'Included in Net Profit' : 'Excluded from Net Profit'}
+                </span>
+              </label>
+            </div>
+          )}
+
+          {auth.isFullAccess && (
+            <div className="mt-4 pt-4 border-t border-gray-100">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">
+                Stock-adjusted margins
+              </label>
+              <p className="text-xs text-gray-500 mb-2">
+                Off by default: Gross Profit is sales minus the purchases booked to Cost of Sales. Turn this on to
+                use Sales − (Opening stock + Purchases − Closing stock) instead, using the stock counts entered on the
+                Stock Value tab (at Cost, ex VAT). Between counts the last count carries forward, so a period only
+                changes when a newer count falls inside it. Net Profit moves by the same amount. Applies to the
+                Overview and Projections total views (not the weekly views). Restricted to Master/Admin accounts.
+              </p>
+              <label className="flex items-center gap-2 cursor-pointer w-fit">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={includeStock}
+                  onClick={toggleIncludeStock}
+                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition ${includeStock ? 'bg-blue-600' : 'bg-gray-300'}`}
+                >
+                  <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${includeStock ? 'translate-x-6' : 'translate-x-1'}`} />
+                </button>
+                <span className="text-sm font-medium text-gray-700">
+                  {includeStock ? 'Stock movement included in margins' : 'Stock movement not included'}
                 </span>
               </label>
             </div>
@@ -1401,6 +1748,18 @@ export default function MobileFriendlyDashboard() {
           {includeOtherIncome && (
             <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm font-semibold">
               💰 Other Operating Income included (switched on in Settings)
+            </div>
+          )}
+          {includeStock && (
+            <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm font-semibold">
+              {viewMode === 'weekly'
+                ? '📦 Stock-adjusted margins are on, but only apply to the total view — the weekly view is not stock-adjusted.'
+                : (() => {
+                    const adj = reportData.reduce((a: number, r: any) => a + Number(r.stock_adjustment || 0), 0);
+                    const n = reportData.reduce((a: number, r: any) => a + Number(r.stock_stores_adjusted || 0), 0);
+                    const t = reportData.reduce((a: number, r: any) => a + Number(r.stock_stores_total || 0), 0);
+                    return `📦 Stock-adjusted margins on: ${adj >= 0 ? '+' : ''}${formatGBP(adj)} stock movement applied to Gross Profit and Net Profit (${n} of ${t} stores had a stock count at both ends of this period; the rest are unadjusted).`;
+                  })()}
             </div>
           )}
           {/* 🔍 FLEXIBLE COLUMN CHANGER BAR + view/download actions */}
@@ -1678,6 +2037,8 @@ export default function MobileFriendlyDashboard() {
               loaded one week of targets, picking a wider date range here will compare that single
               week's projection against a full range of actuals, which will look skewed. Pick a
               date range matching the period your projections cover for a meaningful comparison.
+              Actual Wage % is wages ÷ net sales for the months where wages have been posted; in the
+              weekly view each month&apos;s wages are spread evenly across its days.
             </p>
             <div className="flex gap-2 shrink-0">
               <button
@@ -1699,6 +2060,14 @@ export default function MobileFriendlyDashboard() {
               </button>
             </div>
           </div>
+
+          {includeStock && (
+            <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm font-semibold">
+              {projectionsViewMode === 'weekly'
+                ? '📦 Stock-adjusted margins are on, but only apply to the total view — the weekly view is not stock-adjusted.'
+                : '📦 Actual GP % is stock-adjusted (switched on in Settings).'}
+            </div>
+          )}
 
           {/* 🗑️ PROJECTED VS ACTUAL WASTE SUMMARY */}
           {!projectionsLoading && (wasteSummary.projectedValue > 0 || wasteSummary.actualValue > 0) && (
@@ -1758,11 +2127,12 @@ export default function MobileFriendlyDashboard() {
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Projected Waste %</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Actual Waste %</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Waste Variance</th>
+                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Actual Wage %</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
                     {projectionsWeeklyData.length === 0 && (
-                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={11}>No data in this date range.</td></tr>
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={12}>No data in this date range.</td></tr>
                     )}
                     {projectionsWeeklyData.map((row, idx) => {
                       const salesOver = row.sales_variance >= 0;
@@ -1781,6 +2151,7 @@ export default function MobileFriendlyDashboard() {
                           <td className="px-4 py-3 text-right text-gray-700">{row.projected_waste_pct == null ? '—' : `${row.projected_waste_pct}%`}</td>
                           <td className="px-4 py-3 text-right text-gray-700">{row.actual_waste_pct == null ? '—' : `${row.actual_waste_pct}%`}</td>
                           <td className={`px-4 py-3 text-right font-semibold ${wasteOver == null ? 'text-gray-400' : wasteOver ? 'text-red-700' : 'text-green-700'}`}>{row.waste_variance_pct == null ? '—' : `${row.waste_variance_pct > 0 ? '+' : ''}${row.waste_variance_pct}%`}</td>
+                          <td className="px-4 py-3 text-right text-gray-700">{formatPct(row.actual_wage_pct)}</td>
                         </tr>
                       );
                     })}
@@ -1817,6 +2188,10 @@ export default function MobileFriendlyDashboard() {
                         <div><div className="text-xs text-gray-400 font-medium">Actual Waste %</div><div className="font-semibold">{row.actual_waste_pct == null ? '—' : `${row.actual_waste_pct}%`}</div></div>
                         <div><div className="text-xs text-gray-400 font-medium">Waste Variance</div><div className={`font-bold ${wasteOver == null ? 'text-gray-400' : wasteOver ? 'text-red-700' : 'text-green-700'}`}>{row.waste_variance_pct == null ? '—' : `${row.waste_variance_pct > 0 ? '+' : ''}${row.waste_variance_pct}%`}</div></div>
                       </div>
+                      <div className="pt-2 border-t border-dashed border-gray-100 text-sm">
+                        <div className="text-xs text-gray-400 font-medium">Actual Wage % of Turnover</div>
+                        <div className="font-semibold">{formatPct(row.actual_wage_pct)}</div>
+                      </div>
                     </div>
                   );
                 })}
@@ -1840,11 +2215,12 @@ export default function MobileFriendlyDashboard() {
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Projected Waste %</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Actual Waste %</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Waste Variance</th>
+                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Actual Wage %</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
                     {projectionsData.length === 0 && (
-                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={11}>No projections uploaded for this date range.</td></tr>
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={12}>No projections uploaded for this date range.</td></tr>
                     )}
                     {projectionsData.map((row, idx) => {
                       const salesOver = row.sales_variance >= 0;
@@ -1863,6 +2239,7 @@ export default function MobileFriendlyDashboard() {
                           <td className="px-4 py-3 text-right text-gray-700">{row.projected_waste_pct == null ? '—' : `${row.projected_waste_pct}%`}</td>
                           <td className="px-4 py-3 text-right text-gray-700">{row.actual_waste_pct == null ? '—' : `${row.actual_waste_pct}%`}</td>
                           <td className={`px-4 py-3 text-right font-semibold ${wasteOver == null ? 'text-gray-400' : wasteOver ? 'text-red-700' : 'text-green-700'}`}>{row.waste_variance_pct == null ? '—' : `${row.waste_variance_pct > 0 ? '+' : ''}${row.waste_variance_pct}%`}</td>
+                          <td className="px-4 py-3 text-right text-gray-700">{formatPct(row.actual_wage_pct)}</td>
                         </tr>
                       );
                     })}
@@ -1899,6 +2276,10 @@ export default function MobileFriendlyDashboard() {
                         <div><div className="text-xs text-gray-400 font-medium">Actual Waste %</div><div className="font-semibold">{row.actual_waste_pct == null ? '—' : `${row.actual_waste_pct}%`}</div></div>
                         <div><div className="text-xs text-gray-400 font-medium">Waste Variance</div><div className={`font-bold ${wasteOver == null ? 'text-gray-400' : wasteOver ? 'text-red-700' : 'text-green-700'}`}>{row.waste_variance_pct == null ? '—' : `${row.waste_variance_pct > 0 ? '+' : ''}${row.waste_variance_pct}%`}</div></div>
                       </div>
+                      <div className="pt-2 border-t border-dashed border-gray-100 text-sm">
+                        <div className="text-xs text-gray-400 font-medium">Actual Wage % of Turnover</div>
+                        <div className="font-semibold">{formatPct(row.actual_wage_pct)}</div>
+                      </div>
                     </div>
                   );
                 })}
@@ -1919,6 +2300,11 @@ export default function MobileFriendlyDashboard() {
               📥 Download CSV
             </button>
           </div>
+
+          <p className="text-xs text-gray-400 mb-3 max-w-2xl">
+            Wage % of Turnover = total wage cost (wages + NI + pension) ÷ the store&apos;s net sales (ex VAT) for the
+            whole calendar month the wages relate to. Months where wages haven&apos;t been posted yet show &quot;—&quot;.
+          </p>
 
           {wagesError && (
             <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
@@ -1945,11 +2331,13 @@ export default function MobileFriendlyDashboard() {
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">NI</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Pension</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Total Wage Cost</th>
+                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Turnover</th>
+                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Wage % of Turnover</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
                     {wagesData.length === 0 && (
-                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={10}>No wages data in this date range.</td></tr>
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={12}>No wages data in this date range.</td></tr>
                     )}
                     {wagesData.map((row, idx) => (
                       <tr key={idx} className="hover:bg-gray-50 transition">
@@ -1963,6 +2351,8 @@ export default function MobileFriendlyDashboard() {
                         <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.ni_cost)}</td>
                         <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.pension_cost)}</td>
                         <td className="px-4 py-3 text-right font-bold text-red-700">{formatGBP(row.total_wage_cost)}</td>
+                        <td className="px-4 py-3 text-right text-gray-700">{Number(row.total_wage_cost) > 0 ? formatGBP(row.turnover) : '—'}</td>
+                        <td className="px-4 py-3 text-right font-bold text-gray-900">{formatPct(row.wage_pct_of_turnover)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1978,6 +2368,8 @@ export default function MobileFriendlyDashboard() {
                         <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.niCost)}</td>
                         <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.pensionCost)}</td>
                         <td className="px-4 py-3 text-right text-red-800">{formatGBP(wagesTotals.totalWageCost)}</td>
+                        <td className="px-4 py-3 text-right text-gray-900">{formatGBP(wagesTotals.turnover)}</td>
+                        <td className="px-4 py-3 text-right text-gray-900">{wagesTotals.turnover > 0 ? formatPct((wagesTotals.totalWageCost / wagesTotals.turnover) * 100) : '—'}</td>
                       </tr>
                     </tfoot>
                   )}
@@ -1998,9 +2390,10 @@ export default function MobileFriendlyDashboard() {
                       <div><div className="text-xs text-gray-400 font-medium">Night Hrs</div><div className="font-semibold">{formatHours(wagesTotals.nightHours)}</div></div>
                       <div><div className="text-xs text-gray-400 font-medium">Hol Hrs</div><div className="font-semibold">{formatHours(wagesTotals.holHours)}</div></div>
                     </div>
-                    <div className="pt-2 border-t border-dashed border-gray-700 grid grid-cols-2 gap-3 text-sm">
+                    <div className="pt-2 border-t border-dashed border-gray-700 grid grid-cols-3 gap-3 text-sm">
                       <div><div className="text-xs text-gray-400 font-medium">Total Hrs</div><div className="font-bold">{formatHours(wagesTotals.totalHours)}</div></div>
                       <div><div className="text-xs text-gray-400 font-medium">Total Wage Cost</div><div className="font-bold">{formatGBP(wagesTotals.totalWageCost)}</div></div>
+                      <div><div className="text-xs text-gray-400 font-medium">Wage % of Turnover</div><div className="font-bold">{wagesTotals.turnover > 0 ? formatPct((wagesTotals.totalWageCost / wagesTotals.turnover) * 100) : '—'}</div></div>
                     </div>
                   </div>
                 )}
@@ -2015,12 +2408,321 @@ export default function MobileFriendlyDashboard() {
                       <div><div className="text-xs text-gray-400 font-medium">Night Hrs</div><div className="font-semibold">{formatHours(row.night_hours)}</div></div>
                       <div><div className="text-xs text-gray-400 font-medium">Hol Hrs</div><div className="font-semibold">{formatHours(row.hol_hours)}</div></div>
                     </div>
-                    <div className="pt-2 border-t border-dashed border-gray-100 grid grid-cols-2 gap-3 text-sm">
+                    <div className="pt-2 border-t border-dashed border-gray-100 grid grid-cols-3 gap-3 text-sm">
                       <div><div className="text-xs text-gray-400 font-medium">Total Hrs</div><div className="font-bold">{formatHours(row.total_hours)}</div></div>
                       <div><div className="text-xs text-gray-400 font-medium">Total Wage Cost</div><div className="font-bold text-red-700">{formatGBP(row.total_wage_cost)}</div></div>
+                      <div><div className="text-xs text-gray-400 font-medium">Wage % of Turnover</div><div className="font-bold">{formatPct(row.wage_pct_of_turnover)}</div></div>
                     </div>
                   </div>
                 ))}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {tab === 'stock' && (
+        <>
+          <p className="text-xs text-gray-400 mb-4 max-w-3xl">
+            Stock counted in each store by category, as at a date (the stock held at close of business that day).
+            Cost and Retail come straight from the EPOS stock report: Cost is ex VAT, Retail is the selling value
+            inc VAT, and each has its own VAT column (Cost VAT on the cost, Retail VAT inside the retail value).
+            Weeks Stock in Hand = stock at retail ex VAT ÷ the store&apos;s weekly net sales ex VAT. The latest position uses each store&apos;s latest complete week of sales; the history uses the last complete week up to each count.
+            {auth.isFullAccess ? ' Enter a new count whenever a stocktake is done; re-saving the same store, date and category updates it.' : ' Figures are entered by Master/Admin users.'}
+          </p>
+
+          {stockError && (
+            <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+              Couldn&apos;t load stock values: {stockError}
+            </div>
+          )}
+
+          {stockLoading ? (
+            <LoadingBlock label="Retrieving stock values..." />
+          ) : (
+            <>
+              {/* LATEST POSITION */}
+              <div className="mb-6 bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
+                <div className="px-4 py-3 border-b border-gray-100 text-xs font-semibold uppercase tracking-wider text-gray-500">
+                  Latest stock position <span className="normal-case font-normal text-gray-400">(click a store for the category breakdown)</span>
+                </div>
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Store</th>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">As at</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Cost</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Cost VAT</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Retail</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Retail VAT</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="(Retail − Retail VAT − Cost) ÷ (Retail − Retail VAT)">Stock Margin %</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="The store's net sales ex VAT for its latest complete week">Latest Weekly Sales</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Latest stock at retail ex VAT ÷ latest weekly sales ex VAT">Weeks Stock in Hand</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200 bg-white">
+                    {stockLatestView.filter((r: any) => !selectedBranchName || r.store_name === selectedBranchName).length === 0 && (
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={9}>No stock has been entered yet.</td></tr>
+                    )}
+                    {stockLatest
+                      .filter((r: any) => !selectedBranchName || r.store_name === selectedBranchName)
+                      .map((r: any) => (
+                        <Fragment key={r.key}>
+                          <tr
+                            className="hover:bg-gray-50 transition cursor-pointer"
+                            onClick={() => setStockExpanded((p) => ({ ...p, [`L|${r.key}`]: !p[`L|${r.key}`] }))}
+                          >
+                            <td className="px-4 py-3 font-medium text-gray-900 whitespace-nowrap">{stockExpanded[`L|${r.key}`] ? '▾' : '▸'} {r.store_name}</td>
+                            <td className="px-4 py-3 text-gray-700 whitespace-nowrap">{formatDateGB(r.stock_date)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.cost)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.cost_vat)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.retail)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.retail_vat)}</td>
+                            <td className="px-4 py-3 text-right font-semibold text-gray-900">{formatPct(stockMargin(r))}</td>
+                            <td className="px-4 py-3 text-right text-gray-700" title={r.week_start ? `Week ${r.week_start} to ${r.week_end}` : ''}>{r.turnover == null ? '—' : formatGBP(r.turnover)}</td>
+                            <td className="px-4 py-3 text-right font-bold text-gray-900">{formatWeeks(stockWeeks(r))}</td>
+                          </tr>
+                          {stockExpanded[`L|${r.key}`] &&
+                            [...r.items]
+                              .sort((a: any, b: any) => stockDepts.indexOf(a.department) - stockDepts.indexOf(b.department))
+                              .map((it: any) => (
+                                <tr key={it.id} className="bg-gray-50 text-xs">
+                                  <td className="pl-10 pr-4 py-2 text-gray-600 whitespace-nowrap" colSpan={2}>{it.department}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.cost)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.cost_vat)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail_vat)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatPct(stockMargin(it))}</td>
+                                  <td className="px-4 py-2" colSpan={2}></td>
+                                </tr>
+                              ))}
+                        </Fragment>
+                      ))}
+                  </tbody>
+                  {stockLatestView.filter((r: any) => !selectedBranchName || r.store_name === selectedBranchName).length > 1 && (
+                    <tfoot>
+                      <tr className="bg-gray-50 border-t-2 border-gray-200 font-bold">
+                        <td className="px-4 py-3 text-gray-900" colSpan={2}>Total (latest count per store)</td>
+                        {(() => {
+                          const rows = stockLatestView.filter((r: any) => !selectedBranchName || r.store_name === selectedBranchName);
+                          const t = rows.reduce(
+                            (a: any, r: any) => ({
+                              cost: a.cost + r.cost, cost_vat: a.cost_vat + r.cost_vat,
+                              retail: a.retail + r.retail, retail_vat: a.retail_vat + r.retail_vat,
+                              turnover: a.turnover + Number(r.turnover || 0),
+                            }),
+                            { cost: 0, cost_vat: 0, retail: 0, retail_vat: 0, turnover: 0 }
+                          );
+                          return (
+                            <>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatGBP(t.cost)}</td>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatGBP(t.cost_vat)}</td>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatGBP(t.retail)}</td>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatGBP(t.retail_vat)}</td>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatPct(stockMargin(t))}</td>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatGBP(t.turnover)}</td>
+                              <td className="px-4 py-3 text-right text-gray-900">{formatWeeks(stockWeeks(t))}</td>
+                            </>
+                          );
+                        })()}
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+
+              {/* ENTRY -- Master/Admin only */}
+              {auth.isFullAccess && (
+                <div className="mb-6 bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                  <div className="flex flex-wrap items-end justify-between gap-3 mb-4">
+                    <div>
+                      <h2 className="text-sm font-semibold text-gray-700">Enter / update stock</h2>
+                      <p className="text-xs text-gray-400">
+                        Fastest: copy the rows from the EPOS stock report and paste them below. Or type the figures into the grid.
+                      </p>
+                    </div>
+                    <label className="text-xs font-medium text-gray-500">
+                      Stock date
+                      <input
+                        type="date"
+                        value={stockDate}
+                        onChange={(e) => changeStockDate(e.target.value)}
+                        className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="mb-4">
+                    <label className="text-xs font-medium text-gray-500">Paste from EPOS stock report</label>
+                    <textarea
+                      value={stockPaste}
+                      onChange={(e) => setStockPaste(e.target.value)}
+                      rows={4}
+                      placeholder="Paste the report rows here (include the Filters line at the top to pick up the date automatically). You can paste several stores at once."
+                      className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-xs font-mono text-gray-900"
+                    />
+                    <button
+                      onClick={applyStockPaste}
+                      disabled={stockPaste.trim() === ''}
+                      className="mt-2 inline-flex items-center justify-center bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 font-medium text-sm py-2 px-4 rounded-lg shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      📋 Read pasted report
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-end gap-3 mb-3">
+                    <label className="text-xs font-medium text-gray-500">
+                      Store
+                      <select
+                        value={stockStore || (stockStores[0]?.name ?? '')}
+                        onChange={(e) => setStockStore(e.target.value)}
+                        className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900"
+                      >
+                        {stockStores.map((b: any) => {
+                          const n = Object.values(stockForm[b.name] || {}).filter((f: any) => f.cost !== '' || f.retail !== '' || f.cost_vat !== '' || f.retail_vat !== '').length;
+                          return <option key={b.id} value={b.name}>{b.name}{n > 0 ? ` (${n} categories entered)` : ''}</option>;
+                        })}
+                      </select>
+                    </label>
+                  </div>
+
+                  {(() => {
+                    const store = stockStore || (stockStores[0]?.name ?? '');
+                    const form = stockForm[store] || {};
+                    const blank: StockFields = { cost: '', cost_vat: '', retail: '', retail_vat: '' };
+                    const setField = (dept: string, field: keyof StockFields, value: string) =>
+                      setStockForm((prev) => ({
+                        ...prev,
+                        [store]: { ...(prev[store] || {}), [dept]: { ...((prev[store] || {})[dept] || blank), [field]: value } },
+                      }));
+                    const sum = (field: keyof StockFields) =>
+                      stockDepts.reduce((a, d) => {
+                        const v = parseFloat(String((form[d] || blank)[field]).replace(/,/g, ''));
+                        return a + (Number.isNaN(v) ? 0 : v);
+                      }, 0);
+                    const fields: [keyof StockFields, string][] = [['cost', 'Cost'], ['cost_vat', 'Cost VAT'], ['retail', 'Retail'], ['retail_vat', 'Retail VAT']];
+                    return (
+                      <div className="overflow-x-auto">
+                        <table className="min-w-full text-sm">
+                          <thead>
+                            <tr className="text-left text-xs font-semibold text-gray-500">
+                              <th className="py-2 pr-4">Category</th>
+                              {fields.map(([k, label]) => <th key={k} className="py-2 pr-2 text-right">{label}</th>)}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100">
+                            {stockDepts.map((dept) => (
+                              <tr key={dept}>
+                                <td className="py-2 pr-4 font-medium text-gray-900 whitespace-nowrap">{dept}</td>
+                                {fields.map(([k]) => (
+                                  <td key={k} className="py-1.5 pr-2">
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      placeholder="0.00"
+                                      value={(form[dept] || blank)[k]}
+                                      onChange={(e) => setField(dept, k, e.target.value)}
+                                      className="w-24 sm:w-28 border border-gray-300 rounded-lg px-2 py-1.5 text-sm text-right text-gray-900"
+                                    />
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot>
+                            <tr className="border-t-2 border-gray-200 font-bold text-gray-900">
+                              <td className="py-2 pr-4">Total — {store}</td>
+                              {fields.map(([k]) => <td key={k} className="py-2 pr-2 text-right">{formatGBP(sum(k))}</td>)}
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button
+                      onClick={saveStock}
+                      disabled={stockSaving}
+                      className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {stockSaving ? 'Saving...' : '💾 Save stock'}
+                    </button>
+                    {stockMsg && <span className="text-sm text-gray-600">{stockMsg}</span>}
+                  </div>
+                  <p className="mt-2 text-xs text-gray-400">Saving writes every store you&apos;ve filled in for this date, not just the one shown.</p>
+                </div>
+              )}
+
+              {/* HISTORY */}
+              <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
+                <div className="px-4 py-3 border-b border-gray-100 text-xs font-semibold uppercase tracking-wider text-gray-500">
+                  Stock history{selectedBranchName ? ` — ${selectedBranchName}` : ''}
+                </div>
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Date</th>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Store</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Cost</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Cost VAT</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Retail</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Retail VAT</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Stock at retail ex VAT ÷ the store's net sales ex VAT for the last complete week up to the stock date">Weeks Stock in Hand</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Cost vs previous count</th>
+                      {auth.isFullAccess && <th className="px-4 py-3"></th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200 bg-white">
+                    {stockHistory.filter((r: any) => !selectedBranchName || r.store_name === selectedBranchName).length === 0 && (
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={auth.isFullAccess ? 9 : 8}>No stock entries yet.</td></tr>
+                    )}
+                    {stockHistory
+                      .filter((r: any) => !selectedBranchName || r.store_name === selectedBranchName)
+                      .map((r: any) => (
+                        <Fragment key={r.key}>
+                          <tr
+                            className="hover:bg-gray-50 transition cursor-pointer"
+                            onClick={() => setStockExpanded((p) => ({ ...p, [`H|${r.key}`]: !p[`H|${r.key}`] }))}
+                          >
+                            <td className="px-4 py-3 text-gray-900 whitespace-nowrap">{stockExpanded[`H|${r.key}`] ? '▾' : '▸'} {formatDateGB(r.stock_date)}</td>
+                            <td className="px-4 py-3 text-gray-700 whitespace-nowrap">{r.store_name}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.cost)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.cost_vat)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.retail)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.retail_vat)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700">{formatWeeks(stockWeeks(r))}</td>
+                            <td className={`px-4 py-3 text-right font-semibold ${r.cost_change == null ? 'text-gray-400' : r.cost_change >= 0 ? 'text-gray-900' : 'text-red-700'}`}>
+                              {r.cost_change == null ? '—' : `${r.cost_change >= 0 ? '+' : ''}${formatGBP(r.cost_change)}`}
+                            </td>
+                            {auth.isFullAccess && (
+                              <td className="px-4 py-3 text-right">
+                                <button
+                                  onClick={(e) => { e.stopPropagation(); deleteStockSnapshot(r.store_name, r.stock_date); }}
+                                  className="text-xs text-red-600 hover:text-red-800"
+                                >
+                                  Delete
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                          {stockExpanded[`H|${r.key}`] &&
+                            [...r.items]
+                              .sort((a: any, b: any) => stockDepts.indexOf(a.department) - stockDepts.indexOf(b.department))
+                              .map((it: any) => (
+                                <tr key={it.id} className="bg-gray-50 text-xs">
+                                  <td className="pl-10 pr-4 py-2 text-gray-600 whitespace-nowrap" colSpan={2}>{it.department}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.cost)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.cost_vat)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail)}</td>
+                                  <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail_vat)}</td>
+                                  <td className="px-4 py-2" colSpan={auth.isFullAccess ? 3 : 2}></td>
+                                </tr>
+                              ))}
+                        </Fragment>
+                      ))}
+                  </tbody>
+                </table>
               </div>
             </>
           )}
