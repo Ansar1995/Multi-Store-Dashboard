@@ -52,12 +52,22 @@ function parseEposStockPaste(text: string) {
   };
   for (const line of text.split(/\r?\n/)) {
     let cells = line.split('\t').map((c) => c.trim());
-    if (cells.length < 10) cells = line.trim().split(/\s{2,}/).map((c) => c.trim());
-    if (cells.length < 10 || !/^\d{4,6}$/.test(cells[0])) continue;
-    rows.push({
-      shop: cells[0], dept: cells[1],
-      costVat: num(cells[4]), cost: num(cells[5]), retail: num(cells[8]), retailVat: num(cells[9]),
-    });
+    if (cells.length < 9) cells = line.trim().split(/\s{2,}/).map((c) => c.trim());
+    // Full row: Shop No, Department, Weighed, Quantity, Cost VAT, Cost, NRV, Value, Sales Value, Sales VAT
+    if (cells.length >= 10 && /^\d{4,6}$/.test(cells[0])) {
+      rows.push({
+        shop: cells[0], dept: cells[1],
+        costVat: num(cells[4]), cost: num(cells[5]), retail: num(cells[8]), retailVat: num(cells[9]),
+      });
+      continue;
+    }
+    // Same row copied without the Shop No column (starts at the Department)
+    if (cells.length >= 9 && /^\d{1,5}\s+\S/.test(cells[0]) && /^(yes|no)$/i.test(cells[1])) {
+      rows.push({
+        shop: '', dept: cells[0],
+        costVat: num(cells[3]), cost: num(cells[4]), retail: num(cells[7]), retailVat: num(cells[8]),
+      });
+    }
   }
   return { rows, date };
 }
@@ -508,6 +518,7 @@ export default function MobileFriendlyDashboard() {
   const [stockStore, setStockStore] = useState<string>('');
   const [stockForm, setStockForm] = useState<Record<string, Record<string, StockFields>>>({});
   const [stockPaste, setStockPaste] = useState<string>('');
+  const [stockPasteMsg, setStockPasteMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [stockExpanded, setStockExpanded] = useState<Record<string, boolean>>({});
   const [stockCover, setStockCover] = useState<Record<string, number>>({});
   const [stockLatestWeek, setStockLatestWeek] = useState<Record<string, { turnover: number; start: string; end: string }>>({});
@@ -875,12 +886,20 @@ export default function MobileFriendlyDashboard() {
   }
 
   // Fill the entry grid from rows pasted out of the EPOS stock report.
-  function applyStockPaste() {
-    const { rows, date } = parseEposStockPaste(stockPaste);
+  function applyStockPaste(textArg?: string) {
+    const text = typeof textArg === 'string' ? textArg : stockPaste;
+    const { rows, date } = parseEposStockPaste(text);
     if (rows.length === 0) {
-      setStockMsg("Couldn't find any stock rows in what you pasted. Copy the rows from the EPOS stock report (Shop No through Sales VAT) and paste them here.");
+      const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
+      setStockPasteMsg({
+        ok: false,
+        text:
+          `Couldn't find any stock rows in what you pasted (${lines.length} line${lines.length === 1 ? '' : 's'} received). ` +
+          'Copy the data rows from the EPOS stock report (the lines starting with the shop number, e.g. 60403 1001 GROCERY …) and paste them again.',
+      });
       return;
     }
+    const fallbackStore = stockStore || (stockStores[0]?.name ?? '');
     const useDate = date || stockDate;
     const base = date && date !== stockDate ? buildStockForm(date, stockRows) : stockForm;
     const next: Record<string, Record<string, StockFields>> = {};
@@ -888,26 +907,46 @@ export default function MobileFriendlyDashboard() {
     const unknown = new Set<string>();
     const touched = new Set<string>();
     let used = 0;
+    let noShop = 0;
     for (const r of rows) {
-      const store = branches.find((b: any) => String(b.code).trim() === r.shop);
-      if (!store) { unknown.add(r.shop); continue; }
-      if (!next[store.name]) next[store.name] = {};
-      next[store.name][r.dept] = {
+      let storeName: string | null = null;
+      if (r.shop === '') {
+        storeName = fallbackStore || null;
+        noShop++;
+      } else {
+        const store = branches.find((b: any) => String(b.code).trim() === r.shop);
+        if (store) storeName = store.name;
+        else unknown.add(r.shop);
+      }
+      if (!storeName) continue;
+      if (!next[storeName]) next[storeName] = {};
+      next[storeName][r.dept] = {
         cost: r.cost.toFixed(2), cost_vat: r.costVat.toFixed(2),
         retail: r.retail.toFixed(2), retail_vat: r.retailVat.toFixed(2),
       };
-      touched.add(store.name);
+      touched.add(storeName);
       used++;
+    }
+    if (used === 0) {
+      setStockPasteMsg({
+        ok: false,
+        text: `Read ${rows.length} rows but none matched a store (shop number${unknown.size === 1 ? '' : 's'} ${Array.from(unknown).join(', ')}). Check the shop numbers match your Stores list.`,
+      });
+      return;
     }
     setStockDate(useDate);
     setStockForm(next);
     if (touched.size > 0) setStockStore(Array.from(touched)[0]);
-    setStockPaste('');
-    setStockMsg(
-      `Read ${used} category rows for ${touched.size} store${touched.size === 1 ? '' : 's'} (${Array.from(touched).join(', ') || 'none'}) as at ${useDate}. ` +
-      'Check them, then press Save stock.' +
-      (unknown.size ? ` Skipped unknown shop number${unknown.size === 1 ? '' : 's'}: ${Array.from(unknown).join(', ')}.` : '')
-    );
+    setStockPasteMsg({
+      ok: true,
+      text:
+        `✓ Read ${used} category rows for ${Array.from(touched).join(', ')} as at ${useDate}` +
+        (date ? ' (date taken from the report)' : ' (no date in what you pasted — check the Stock date above)') +
+        (noShop > 0 ? `; no shop number was pasted so the figures went to ${fallbackStore}` : '') +
+        '. Check the grid below, then press Save stock.' +
+        (unknown.size ? ` Skipped unknown shop number${unknown.size === 1 ? '' : 's'}: ${Array.from(unknown).join(', ')}.` : ''),
+    });
+    setStockMsg(null);
   }
 
   async function saveStock() {
@@ -1253,7 +1292,7 @@ export default function MobileFriendlyDashboard() {
 
   const downloadWagesCSV = () => {
     if (wagesData.length === 0) return;
-    const headers = ['Month', 'Store', 'Day Hours', 'Night Hours', 'Hol Hours', 'Total Hours', 'Wages Cost', 'NI Cost', 'Pension Cost', 'Total Wage Cost', 'Turnover (month)', 'Wage % of Turnover'];
+    const headers = ['Month', 'Store', 'Day Hours', 'Night Hours', 'Hol Hours', 'Total Hours', 'Wages Cost', 'NI Cost', 'Pension Cost', 'Total Wage Cost', 'Wage % of Turnover'];
     const csvRows = [headers.join(',')];
     for (const row of wagesData) {
       csvRows.push([
@@ -1261,7 +1300,7 @@ export default function MobileFriendlyDashboard() {
         `"${String(row.branch_name).replace(/"/g, '""')}"`,
         row.day_hours, row.night_hours, row.hol_hours, row.total_hours,
         row.wages_cost, row.ni_cost, row.pension_cost, row.total_wage_cost,
-        row.turnover, row.wage_pct_of_turnover ?? '',
+        row.wage_pct_of_turnover ?? '',
       ].join(','));
     }
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -2331,13 +2370,12 @@ export default function MobileFriendlyDashboard() {
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">NI</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Pension</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Total Wage Cost</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Turnover</th>
                       <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Wage % of Turnover</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
                     {wagesData.length === 0 && (
-                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={12}>No wages data in this date range.</td></tr>
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={11}>No wages data in this date range.</td></tr>
                     )}
                     {wagesData.map((row, idx) => (
                       <tr key={idx} className="hover:bg-gray-50 transition">
@@ -2351,7 +2389,6 @@ export default function MobileFriendlyDashboard() {
                         <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.ni_cost)}</td>
                         <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.pension_cost)}</td>
                         <td className="px-4 py-3 text-right font-bold text-red-700">{formatGBP(row.total_wage_cost)}</td>
-                        <td className="px-4 py-3 text-right text-gray-700">{Number(row.total_wage_cost) > 0 ? formatGBP(row.turnover) : '—'}</td>
                         <td className="px-4 py-3 text-right font-bold text-gray-900">{formatPct(row.wage_pct_of_turnover)}</td>
                       </tr>
                     ))}
@@ -2368,7 +2405,6 @@ export default function MobileFriendlyDashboard() {
                         <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.niCost)}</td>
                         <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.pensionCost)}</td>
                         <td className="px-4 py-3 text-right text-red-800">{formatGBP(wagesTotals.totalWageCost)}</td>
-                        <td className="px-4 py-3 text-right text-gray-900">{formatGBP(wagesTotals.turnover)}</td>
                         <td className="px-4 py-3 text-right text-gray-900">{wagesTotals.turnover > 0 ? formatPct((wagesTotals.totalWageCost / wagesTotals.turnover) * 100) : '—'}</td>
                       </tr>
                     </tfoot>
@@ -2556,18 +2592,31 @@ export default function MobileFriendlyDashboard() {
                     <label className="text-xs font-medium text-gray-500">Paste from EPOS stock report</label>
                     <textarea
                       value={stockPaste}
-                      onChange={(e) => setStockPaste(e.target.value)}
+                      onChange={(e) => { setStockPaste(e.target.value); setStockPasteMsg(null); }}
+                      onPaste={(e) => {
+                        const t = e.clipboardData.getData('text');
+                        if (t) {
+                          e.preventDefault();
+                          setStockPaste(t);
+                          applyStockPaste(t);
+                        }
+                      }}
                       rows={4}
-                      placeholder="Paste the report rows here (include the Filters line at the top to pick up the date automatically). You can paste several stores at once."
+                      placeholder="Click here and paste (Ctrl+V) the rows copied from the EPOS stock report. Include the Filters line at the top to pick up the date automatically. You can paste several stores at once — it reads them as soon as you paste."
                       className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-xs font-mono text-gray-900"
                     />
                     <button
-                      onClick={applyStockPaste}
+                      onClick={() => applyStockPaste()}
                       disabled={stockPaste.trim() === ''}
                       className="mt-2 inline-flex items-center justify-center bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 font-medium text-sm py-2 px-4 rounded-lg shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       📋 Read pasted report
                     </button>
+                    {stockPasteMsg && (
+                      <div className={`mt-2 p-3 rounded-lg text-sm border ${stockPasteMsg.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'}`}>
+                        {stockPasteMsg.text}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-end gap-3 mb-3">
