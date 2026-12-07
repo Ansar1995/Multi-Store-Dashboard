@@ -552,7 +552,10 @@ export default function MobileFriendlyDashboard() {
   const [stockPasteMsg, setStockPasteMsg] = useState<{ ok: boolean; warn?: boolean; text: string } | null>(null);
   const [stockExpanded, setStockExpanded] = useState<Record<string, boolean>>({});
   const [stockCover, setStockCover] = useState<Record<string, number>>({});
-  const [stockLatestWeek, setStockLatestWeek] = useState<Record<string, { turnover: number; start: string; end: string }>>({});
+  // Department weekly sales for the week up to each stock count: key "store|date|dept"
+  const [stockCoverDept, setStockCoverDept] = useState<Record<string, number>>({});
+  // The week used for each count: key "store|date" -> "2026-10-24 to 2026-10-30"
+  const [stockCoverWeek, setStockCoverWeek] = useState<Record<string, string>>({});
   const [stockSaving, setStockSaving] = useState(false);
   const [stockMsg, setStockMsg] = useState<string | null>(null);
   const [wagesLoading, setWagesLoading] = useState(false);
@@ -898,14 +901,19 @@ export default function MobileFriendlyDashboard() {
     const { data: cover } = await supabase.rpc('get_stock_cover');
     if (cover) {
       const m: Record<string, number> = {};
-      for (const c of cover) m[`${c.store_name}|${c.stock_date}`] = Number(c.week_turnover || 0);
+      const w: Record<string, string> = {};
+      for (const c of cover) {
+        m[`${c.store_name}|${c.stock_date}`] = Number(c.week_turnover || 0);
+        w[`${c.store_name}|${c.stock_date}`] = `${c.week_start} to ${c.week_end}`;
+      }
       setStockCover(m);
+      setStockCoverWeek(w);
     }
-    const { data: lw } = await supabase.rpc('get_latest_weekly_turnover');
-    if (lw) {
-      const m: Record<string, { turnover: number; start: string; end: string }> = {};
-      for (const c of lw) m[c.store_name] = { turnover: Number(c.week_turnover || 0), start: c.week_start, end: c.week_end };
-      setStockLatestWeek(m);
+    const { data: cvd } = await supabase.rpc('get_stock_cover_by_dept');
+    if (cvd) {
+      const m: Record<string, number> = {};
+      for (const c of cvd) m[`${c.store_name}|${c.stock_date}|${c.department}`] = Number(c.week_turnover || 0);
+      setStockCoverDept(m);
     }
     setStockLoading(false);
   }
@@ -1242,6 +1250,16 @@ export default function MobileFriendlyDashboard() {
   };
   const formatWeeks = (w: number | null) => (w == null ? '—' : `${w.toFixed(1)} wks`);
 
+  // Weeks stock in hand for one department = its stock at retail ex VAT divided
+  // by that department's weekly net sales ex VAT. Returns a reason when it
+  // can't be worked out (e.g. the stock report gives no retail value).
+  const deptWeeks = (it: any, turnover: number | undefined) => {
+    const retailEx = Number(it.retail || 0) - Number(it.retail_vat || 0);
+    if (retailEx <= 0) return { weeks: null as number | null, note: 'The stock report gives no retail value for this department' };
+    if (turnover == null || turnover <= 0) return { weeks: null as number | null, note: 'No sales in this department in that week' };
+    return { weeks: retailEx / turnover, note: '' };
+  };
+
   const formatDateGB = (iso: string) =>
     new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
@@ -1285,17 +1303,9 @@ export default function MobileFriendlyDashboard() {
     return Array.from(latest.values()).sort((a, b) => String(a.store_name).localeCompare(String(b.store_name)));
   }, [stockSnapshots]);
 
-  // Latest stock per store measured against each store's latest complete week of sales.
-  const stockLatestView = useMemo(
-    () =>
-      stockLatest.map((r: any) => ({
-        ...r,
-        turnover: stockLatestWeek[r.store_name]?.turnover ?? null,
-        week_start: stockLatestWeek[r.store_name]?.start ?? null,
-        week_end: stockLatestWeek[r.store_name]?.end ?? null,
-      })),
-    [stockLatest, stockLatestWeek]
-  );
+  // Latest stock per store, measured against sales for the week up to its stock
+  // valuation date (same week the department figures use).
+  const stockLatestView = stockLatest;
 
   const stockHistory = useMemo(
     () =>
@@ -2495,7 +2505,7 @@ export default function MobileFriendlyDashboard() {
             Stock counted in each store by category, as at a date (the stock held at close of business that day).
             Cost and Retail come straight from the EPOS stock report: Cost is ex VAT, Retail is the selling value
             inc VAT, and each has its own VAT column (Cost VAT on the cost, Retail VAT inside the retail value).
-            Weeks Stock in Hand = stock at retail ex VAT ÷ the store&apos;s weekly net sales ex VAT. The latest position uses each store&apos;s latest complete week of sales; the history uses the last complete week up to each count.
+            Weeks Stock in Hand = stock at retail ex VAT ÷ the store&apos;s weekly net sales ex VAT. Sales are for the last complete week up to each stock valuation date, for both the store and its departments. Click a store to see the figures by department: each department is measured against its own sales for the week up to the stock valuation date (a department shows "—" if the stock report gives it no retail value, or it had no sales that week).
             {auth.isFullAccess ? ' Enter a new count whenever a stocktake is done; re-saving the same store, date and category updates it.' : ' Figures are entered by Master/Admin users.'}
           </p>
 
@@ -2524,8 +2534,8 @@ export default function MobileFriendlyDashboard() {
                       <th className="px-4 py-3 text-right font-semibold text-gray-600">Retail</th>
                       <th className="px-4 py-3 text-right font-semibold text-gray-600">Retail VAT</th>
                       <th className="px-4 py-3 text-right font-semibold text-gray-600" title="(Retail − Retail VAT − Cost) ÷ (Retail − Retail VAT)">Stock Margin %</th>
-                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="The store's net sales ex VAT for its latest complete week">Latest Weekly Sales</th>
-                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Latest stock at retail ex VAT ÷ latest weekly sales ex VAT">Weeks Stock in Hand</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="The store's net sales ex VAT for the last complete week up to the stock date">Weekly Sales (to stock date)</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Stock at retail ex VAT ÷ weekly sales ex VAT for the week up to the stock date">Weeks Stock in Hand</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
@@ -2547,7 +2557,7 @@ export default function MobileFriendlyDashboard() {
                             <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.retail)}</td>
                             <td className="px-4 py-3 text-right text-gray-700">{formatGBP(r.retail_vat)}</td>
                             <td className="px-4 py-3 text-right font-semibold text-gray-900">{formatPct(stockMargin(r))}</td>
-                            <td className="px-4 py-3 text-right text-gray-700" title={r.week_start ? `Week ${r.week_start} to ${r.week_end}` : ''}>{r.turnover == null ? '—' : formatGBP(r.turnover)}</td>
+                            <td className="px-4 py-3 text-right text-gray-700" title={`Week ${stockCoverWeek[`${r.store_name}|${r.stock_date}`] || ''}`}>{r.turnover == null ? '—' : formatGBP(r.turnover)}</td>
                             <td className="px-4 py-3 text-right font-bold text-gray-900">{formatWeeks(stockWeeks(r))}</td>
                           </tr>
                           {stockExpanded[`L|${r.key}`] &&
@@ -2561,7 +2571,21 @@ export default function MobileFriendlyDashboard() {
                                   <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail)}</td>
                                   <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail_vat)}</td>
                                   <td className="px-4 py-2 text-right text-gray-600">{formatPct(stockMargin(it))}</td>
-                                  <td className="px-4 py-2" colSpan={2}></td>
+                                  {(() => {
+                                    const t = stockCoverDept[`${r.store_name}|${r.stock_date}|${it.department}`];
+                                    const d = deptWeeks(it, t);
+                                    return (
+                                      <>
+                                        <td
+                                          className="px-4 py-2 text-right text-gray-600"
+                                          title={`Department sales for the week ${stockCoverWeek[`${r.store_name}|${r.stock_date}`] || ''} (the last complete week up to the stock date)`}
+                                        >
+                                          {t == null ? '—' : formatGBP(t)}
+                                        </td>
+                                        <td className="px-4 py-2 text-right font-semibold text-gray-800" title={d.note}>{formatWeeks(d.weeks)}</td>
+                                      </>
+                                    );
+                                  })()}
                                 </tr>
                               ))}
                         </Fragment>
@@ -2808,7 +2832,11 @@ export default function MobileFriendlyDashboard() {
                                   <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.cost_vat)}</td>
                                   <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail)}</td>
                                   <td className="px-4 py-2 text-right text-gray-600">{formatGBP(it.retail_vat)}</td>
-                                  <td className="px-4 py-2" colSpan={auth.isFullAccess ? 3 : 2}></td>
+                                  {(() => {
+                                    const d = deptWeeks(it, stockCoverDept[`${r.store_name}|${r.stock_date}|${it.department}`]);
+                                    return <td className="px-4 py-2 text-right font-semibold text-gray-800" title={d.note || `Department sales for the week ${stockCoverWeek[`${r.store_name}|${r.stock_date}`] || ''}`}>{formatWeeks(d.weeks)}</td>;
+                                  })()}
+                                  <td className="px-4 py-2" colSpan={auth.isFullAccess ? 2 : 1}></td>
                                 </tr>
                               ))}
                         </Fragment>
