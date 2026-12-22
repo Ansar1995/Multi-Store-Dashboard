@@ -1815,7 +1815,7 @@ export default function MobileFriendlyDashboard() {
 
       {tab === 'overview' && (
         <>
-          {includeProjected && projectedExtraTotal > 0 && (
+          {projectedExtraTotal > 0 && (
             <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm font-semibold">
               🔮 Projected Costs included
             </div>
@@ -3094,9 +3094,9 @@ export default function MobileFriendlyDashboard() {
 
       {tab === 'tree' && (
         <>
-          {includeProjected && (
+          {(includeProjected || treeData.some((r: any) => r.account === 'Projected Costs')) && (
             <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm">
-              🔮 This period is still in progress -- a "Projected Costs" account is included below with the still-to-be-invoiced management fee, finance costs and misc.
+              🔮 A "Projected Costs" account is included below with the management fee not yet invoiced (plus finance costs and misc while the period is in progress). Invoiced management fees are shown against each store, split as per your projections.
             </div>
           )}
           <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
