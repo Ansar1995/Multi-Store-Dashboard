@@ -1705,11 +1705,11 @@ export default function MobileFriendlyDashboard() {
               ['projections', '🔮 Projections'],
               ['wages', '🧾 Wages & Hours'],
               ['stock', '📦 Stock Value'],
-              ['cash', '💷 Cash Due'],
               ['budget', '🎯 Hours Budget'],
               ['suppliers', '🚚 Suppliers'],
               ['tree', '🌳 Cost Tree'],
               ['other_income', '💰 Other Income'],
+              ['cash', '💷 Cash Due'],
               ['vat_return', '🧮 VAT Return'],
             ] as [Tab, string][]).filter(([key]) => key !== 'cash' || auth.isFullAccess).map(([key, label]) => (
               <button
