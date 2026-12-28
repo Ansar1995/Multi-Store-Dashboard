@@ -3142,7 +3142,7 @@ export default function MobileFriendlyDashboard() {
                       <tr>
                         <th className="px-4 py-3 text-left font-semibold text-gray-600">{forecastDaily ? 'Day' : 'Week'}</th>
                         <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Takings (inc VAT) from 3 days earlier reaching the bank">Takings banked</th>
-                        <th className="px-4 py-3 text-right font-semibold text-gray-600" title="VAT, wages, management fee and Holloway Road rent are paid from the second account, so they come off the takings">Set aside (2nd account)</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Net VAT due, wages, management fee and Holloway Road rent are paid from the second account, so they come off the takings">Set aside (2nd account)</th>
                         <th className="px-4 py-3 text-right font-semibold text-gray-600">Co-op direct debit</th>
                         <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Cash-paid suppliers such as Euro Express, at their recent average">Cash suppliers</th>
                         <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Other supplier payments: uploaded invoices, then recent average once the uploads run out">Other suppliers</th>
@@ -3173,7 +3173,7 @@ export default function MobileFriendlyDashboard() {
                   taken to reach the bank 3 days after the sale, cash and card alike, using the same weekday&apos;s average over the last 8 weeks once actual sales run out.
                   {forecastRows[0] && (
                     <>
-                      {' '}Set aside each day for the second account: the VAT element of takings, wages {formatGBP(Number(forecastRows[0].setaside_wages))}, management fee {formatGBP(Number(forecastRows[0].setaside_mgmt))} and
+                      {' '}Set aside each day for the second account: net VAT due (output VAT on takings less input VAT on purchases, 91-day average; currently {formatGBP(Number(forecastRows[0].setaside_vat))} on the first day), wages {formatGBP(Number(forecastRows[0].setaside_wages))}, management fee {formatGBP(Number(forecastRows[0].setaside_mgmt))} and
                       Holloway Road rent {formatGBP(Number(forecastRows[0].setaside_rent))} (a day&apos;s share of the latest invoice, spread over a 91-day quarter; wages are a daily average of the last 3 months).
                     </>
                   )}
