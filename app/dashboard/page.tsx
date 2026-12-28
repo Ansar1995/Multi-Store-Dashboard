@@ -26,7 +26,7 @@ const INCLUDE_OTHER_INCOME_KEY = 'msd_include_other_income';
 // saved (by switching it off in Settings) turns it off.
 const INCLUDE_STOCK_KEY = 'msd_include_stock_margin';
 
-type Tab = 'overview' | 'wages' | 'budget' | 'suppliers' | 'tree' | 'projections' | 'other_income' | 'vat_return' | 'stock';
+type Tab = 'overview' | 'wages' | 'budget' | 'suppliers' | 'tree' | 'projections' | 'other_income' | 'vat_return' | 'stock' | 'cash';
 
 // EPOS stock departments, in the order they appear on the EPOS stock report.
 const DEFAULT_STOCK_DEPTS = [
@@ -558,6 +558,25 @@ export default function MobileFriendlyDashboard() {
   const [stockCoverWeek, setStockCoverWeek] = useState<Record<string, string>>({});
   const [stockSaving, setStockSaving] = useState(false);
   const [stockMsg, setStockMsg] = useState<string | null>(null);
+
+  // Cash Due tab (Master/Admin): Co-op direct debit schedule + main-account cash forecast
+  const [ddSchedule, setDdSchedule] = useState<any[]>([]);
+  const [ddDetail, setDdDetail] = useState<Record<string, any[]>>({});
+  const [ddExpanded, setDdExpanded] = useState<Record<string, boolean>>({});
+  const [forecastRows, setForecastRows] = useState<any[]>([]);
+  const [bankBal, setBankBal] = useState<any | null>(null);
+  const [balInput, setBalInput] = useState('');
+  const [balDate, setBalDate] = useState<string>(todayStr());
+  const [balNote, setBalNote] = useState('');
+  const [adjRows, setAdjRows] = useState<any[]>([]);
+  const [adjDate, setAdjDate] = useState<string>(todayStr());
+  const [adjDesc, setAdjDesc] = useState('');
+  const [adjAmt, setAdjAmt] = useState('');
+  const [adjDir, setAdjDir] = useState<'out' | 'in'>('out');
+  const [cashLoading, setCashLoading] = useState(false);
+  const [cashError, setCashError] = useState<string | null>(null);
+  const [cashMsg, setCashMsg] = useState<string | null>(null);
+  const [forecastDaily, setForecastDaily] = useState(false);
   const [wagesLoading, setWagesLoading] = useState(false);
   const [wagesError, setWagesError] = useState<string | null>(null);
 
@@ -918,6 +937,68 @@ export default function MobileFriendlyDashboard() {
     setStockLoading(false);
   }
 
+  async function loadCash() {
+    setCashLoading(true);
+    setCashError(null);
+    const [sch, fc, bal, adj] = await Promise.all([
+      supabase.rpc('get_direct_debit_schedule'),
+      supabase.rpc('get_main_account_forecast', { p_days: 56 }),
+      supabase.from('bank_balance').select('*').order('as_at', { ascending: false }).order('id', { ascending: false }).limit(1),
+      supabase.from('cash_adjustments').select('*').order('adj_date', { ascending: true }),
+    ]);
+    const err = sch.error || fc.error || bal.error || adj.error;
+    if (err) setCashError(err.message);
+    setDdSchedule(sch.data || []);
+    setForecastRows(fc.data || []);
+    setBankBal(bal.data && bal.data.length ? bal.data[0] : null);
+    setAdjRows(adj.data || []);
+    setDdDetail({});
+    setDdExpanded({});
+    setCashLoading(false);
+  }
+
+  async function toggleDdDetail(date: string, supplier: string) {
+    const key = `${date}|${supplier}`;
+    setDdExpanded((p) => ({ ...p, [key]: !p[key] }));
+    if (!ddDetail[key]) {
+      const { data } = await supabase.rpc('get_direct_debit_detail', { p_collection: date, p_supplier: supplier });
+      if (data) setDdDetail((p) => ({ ...p, [key]: data }));
+    }
+  }
+
+  async function saveBalance() {
+    const v = parseFloat(String(balInput).replace(/[£,\s]/g, ''));
+    if (Number.isNaN(v)) { setCashMsg('Enter the bank balance as a number.'); return; }
+    if (!balDate) { setCashMsg('Choose the date the balance is as at.'); return; }
+    const { error } = await supabase.from('bank_balance').insert({ balance: v, as_at: balDate, note: balNote || null });
+    if (error) { setCashMsg(`Failed to save: ${error.message}`); return; }
+    setCashMsg('Balance saved.');
+    setBalInput('');
+    setBalNote('');
+    await loadCash();
+  }
+
+  async function addAdjustment() {
+    const v = parseFloat(String(adjAmt).replace(/[£,\s]/g, ''));
+    if (Number.isNaN(v) || v === 0) { setCashMsg('Enter the adjustment amount as a number.'); return; }
+    if (!adjDesc.trim()) { setCashMsg('Add a short description for the adjustment.'); return; }
+    const { error } = await supabase.from('cash_adjustments').insert({
+      adj_date: adjDate, description: adjDesc.trim(), amount: adjDir === 'out' ? -Math.abs(v) : Math.abs(v),
+    });
+    if (error) { setCashMsg(`Failed to save: ${error.message}`); return; }
+    setCashMsg('Adjustment added.');
+    setAdjDesc('');
+    setAdjAmt('');
+    await loadCash();
+  }
+
+  async function deleteAdjustment(id: number) {
+    if (!window.confirm('Delete this adjustment?')) return;
+    const { error } = await supabase.from('cash_adjustments').delete().eq('id', id);
+    if (error) setCashMsg(`Failed to delete: ${error.message}`);
+    else await loadCash();
+  }
+
   function changeStockDate(value: string) {
     setStockDate(value);
     setStockForm(buildStockForm(value, stockRows));
@@ -1123,8 +1204,9 @@ export default function MobileFriendlyDashboard() {
 
   useEffect(() => {
     if (tab === 'stock') loadStock();
+    if (tab === 'cash' && auth.isFullAccess) loadCash();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
+  }, [tab, auth.isFullAccess]);
 
   useEffect(() => {
     if (tab !== 'projections') return;
@@ -1227,6 +1309,43 @@ export default function MobileFriendlyDashboard() {
     new Date(isoDate + 'T00:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
 
   const formatPct = (v: any) => (v == null || v === '' ? '—' : `${Number(v).toFixed(1)}%`);
+
+  // Direct debits still to come (today onwards)
+  const nextDd = useMemo(() => {
+    const t = todayStr();
+    return ddSchedule.filter((r: any) => r.collection_date >= t);
+  }, [ddSchedule]);
+
+  // Cash forecast shaped for the table: weekly blocks of 7 days, or day by day
+  const forecastView = useMemo(() => {
+    const shape = (key: string, label: string, r: any) => ({
+      key, label,
+      takings: Number(r.takings_gross), setaside: Number(r.setaside_vat) + Number(r.setaside_wages) + Number(r.setaside_mgmt) + Number(r.setaside_rent),
+      mainIn: Number(r.main_in), dd: Number(r.dd_out), cash: Number(r.cash_suppliers), other: Number(r.other_suppliers),
+      adj: Number(r.adjustments), closing: Number(r.closing_balance), low: Number(r.closing_balance),
+      est: !!(r.takings_est || r.dd_est || r.other_est),
+    });
+    if (forecastDaily) return forecastRows.map((r: any) => shape(r.fday, formatDayLabel(r.fday), r));
+    const weeks: any[] = [];
+    forecastRows.forEach((r: any, i: number) => {
+      const d = shape(r.fday, '', r);
+      const w = Math.floor(i / 7);
+      if (!weeks[w]) weeks[w] = { ...d, key: r.fday, label: `${formatDayLabel(r.fday)} – `, takings: 0, setaside: 0, mainIn: 0, dd: 0, cash: 0, other: 0, adj: 0, low: Infinity, est: false };
+      const x = weeks[w];
+      x.label = `${formatDayLabel(weeks[w].key)} – ${formatDayLabel(r.fday)}`;
+      x.takings += d.takings; x.setaside += d.setaside; x.mainIn += d.mainIn; x.dd += d.dd; x.cash += d.cash; x.other += d.other; x.adj += d.adj;
+      x.closing = d.closing; x.low = Math.min(x.low, d.low); x.est = x.est || d.est;
+    });
+    return weeks;
+  }, [forecastRows, forecastDaily]);
+
+  const forecastLow = useMemo(() => {
+    let low: any = null;
+    for (const r of forecastRows) if (!low || Number(r.closing_balance) < Number(low.closing_balance)) low = r;
+    return low;
+  }, [forecastRows]);
+
+  const firstShortfall = useMemo(() => forecastRows.find((r: any) => Number(r.closing_balance) < 0) || null, [forecastRows]);
 
   // Stores that hold stock (Central Costs doesn't).
   const stockStores = useMemo(
@@ -1558,12 +1677,13 @@ export default function MobileFriendlyDashboard() {
               ['projections', '🔮 Projections'],
               ['wages', '🧾 Wages & Hours'],
               ['stock', '📦 Stock Value'],
+              ['cash', '💷 Cash Due'],
               ['budget', '🎯 Hours Budget'],
               ['suppliers', '🚚 Suppliers'],
               ['tree', '🌳 Cost Tree'],
               ['other_income', '💰 Other Income'],
               ['vat_return', '🧮 VAT Return'],
-            ] as [Tab, string][]).map(([key, label]) => (
+            ] as [Tab, string][]).filter(([key]) => key !== 'cash' || auth.isFullAccess).map(([key, label]) => (
               <button
                 key={key}
                 onClick={() => setTab(key)}
@@ -1706,7 +1826,7 @@ export default function MobileFriendlyDashboard() {
       )}
 
       {/* 🗓️ MOBILE & DESKTOP FRIENDLY FILTERS TOOLBAR (Store always shown; date range shown for Overview/Wages) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4 bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+      <div className={`grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4 bg-white p-4 rounded-xl border border-gray-200 shadow-sm ${tab === 'cash' ? 'hidden' : ''}`}>
         <div>
           <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">Store Filter</label>
           <select value={branchId} onChange={(e) => setBranchId(e.target.value)} className="w-full rounded-lg border-gray-300 p-2 text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none">
@@ -2843,6 +2963,271 @@ export default function MobileFriendlyDashboard() {
                       ))}
                   </tbody>
                 </table>
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {tab === 'cash' && auth.isFullAccess && (
+        <>
+          <p className="text-xs text-gray-400 mb-4 max-w-3xl">
+            Co-op Wholesale is paid by direct debit every Wednesday: the first Wednesday on or after the invoice date + 12 days. The amount
+            is the invoice total (inc VAT) less any Co-op credit that applies to it. Amounts are only as current as the last Costs upload,
+            so check &quot;Invoices loaded up to&quot; below. Everything else you pay by bank transfer is treated as already paid when its invoice is uploaded.
+          </p>
+
+          {cashError && (
+            <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+              Couldn&apos;t load the cash figures: {cashError}
+            </div>
+          )}
+
+          {cashLoading ? (
+            <LoadingBlock label="Working out what is due..." />
+          ) : (
+            <>
+              {ddSchedule.some((r: any) => r.credit_missing && !r.is_past) && (
+                <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm font-semibold">
+                  ⚠️ A large Co-op invoice in the schedule has no credit matched against it yet, so its full value is shown. If a credit is due, the debit will be lower.
+                </div>
+              )}
+
+              {/* HEADLINES */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
+                {[0, 1].map((i) => {
+                  const r = nextDd[i];
+                  return (
+                    <div key={i} className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                      <div className="text-xs font-semibold uppercase tracking-wider text-gray-500">{i === 0 ? 'Next direct debit' : 'Following direct debit'}</div>
+                      {r ? (
+                        <>
+                          <div className="text-2xl font-bold text-gray-900 mt-1">{formatGBP(Number(r.net_due))}</div>
+                          <div className="text-xs text-gray-500 mt-1">
+                            {formatDayLabel(r.collection_date)} · {r.supplier}
+                            <br />
+                            {r.invoice_count} invoices dated {formatDayLabel(r.first_invoice)}{r.first_invoice !== r.last_invoice ? ` – ${formatDayLabel(r.last_invoice)}` : ''}
+                            {Number(r.credits) > 0 && <><br />after {formatGBP(Number(r.credits))} Co-op credit</>}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-sm text-gray-400 mt-2">Nothing scheduled from the invoices loaded so far.</div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-gray-500">Lowest main-account balance (8 weeks)</div>
+                  {forecastLow ? (
+                    <>
+                      <div className={`text-2xl font-bold mt-1 ${Number(forecastLow.closing_balance) < 0 ? 'text-red-700' : 'text-gray-900'}`}>{formatGBP(Number(forecastLow.closing_balance))}</div>
+                      <div className="text-xs text-gray-500 mt-1">
+                        on {formatDayLabel(forecastLow.fday)}
+                        {firstShortfall && <><br /><span className="text-red-700 font-semibold">Goes overdrawn from {formatDayLabel(firstShortfall.fday)}</span></>}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-sm text-gray-400 mt-2">Enter your bank balance below to see the forecast.</div>
+                  )}
+                </div>
+              </div>
+
+              {/* BANK BALANCE */}
+              <div className="mb-4 bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                <h2 className="text-sm font-semibold text-gray-700 mb-1">Main account balance</h2>
+                <p className="text-xs text-gray-400 mb-3">
+                  {bankBal
+                    ? `Forecast starts from ${formatGBP(Number(bankBal.balance))} as at ${formatDateGB(bankBal.as_at)}${bankBal.note ? ` (${bankBal.note})` : ''}.`
+                    : 'No balance saved yet. Type your current balance and the date it is as at, then save.'}
+                  {' '}Update it whenever you like; the latest one saved is used.
+                </p>
+                <div className="flex flex-wrap items-end gap-3">
+                  <label className="text-xs font-medium text-gray-500">
+                    Balance (£)
+                    <input type="text" inputMode="decimal" value={balInput} onChange={(e) => setBalInput(e.target.value)} placeholder="0.00"
+                      className="mt-1 block w-36 border border-gray-300 rounded-lg px-3 py-2 text-sm text-right text-gray-900" />
+                  </label>
+                  <label className="text-xs font-medium text-gray-500">
+                    As at
+                    <input type="date" value={balDate} onChange={(e) => setBalDate(e.target.value)}
+                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                  </label>
+                  <label className="text-xs font-medium text-gray-500">
+                    Note (optional)
+                    <input type="text" value={balNote} onChange={(e) => setBalNote(e.target.value)}
+                      className="mt-1 block w-48 border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                  </label>
+                  <button onClick={saveBalance}
+                    className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
+                    💾 Save balance
+                  </button>
+                </div>
+                {cashMsg && <p className="mt-2 text-sm text-gray-600">{cashMsg}</p>}
+              </div>
+
+              {/* DIRECT DEBIT SCHEDULE */}
+              <div className="mb-6 bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
+                <div className="px-4 py-3 border-b border-gray-100 text-xs font-semibold uppercase tracking-wider text-gray-500">
+                  Direct debits <span className="normal-case font-normal text-gray-400">(click a row to see the invoices by store)</span>
+                </div>
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Collection</th>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Supplier</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Invoices</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Invoice total</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">Credit</th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-600">To be taken</th>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Invoice dated</th>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-600">Invoices loaded up to</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200 bg-white">
+                    {ddSchedule.length === 0 && (
+                      <tr><td className="px-4 py-8 text-center text-gray-400" colSpan={8}>No direct debit invoices found.</td></tr>
+                    )}
+                    {ddSchedule.map((r: any) => {
+                      const key = `${r.collection_date}|${r.supplier}`;
+                      const open = !!ddExpanded[key];
+                      return (
+                        <Fragment key={key}>
+                          <tr className={`hover:bg-gray-50 transition cursor-pointer ${r.is_past ? 'text-gray-400' : ''}`} onClick={() => toggleDdDetail(r.collection_date, r.supplier)}>
+                            <td className={`px-4 py-3 whitespace-nowrap font-medium ${r.is_past ? '' : 'text-gray-900'}`}>{open ? '▾' : '▸'} {formatDayLabel(r.collection_date)}{r.is_past ? ' (taken)' : ''}</td>
+                            <td className="px-4 py-3 whitespace-nowrap">{r.supplier}</td>
+                            <td className="px-4 py-3 text-right">{r.invoice_count}</td>
+                            <td className="px-4 py-3 text-right">{formatGBP(Number(r.invoice_total))}</td>
+                            <td className="px-4 py-3 text-right">{Number(r.credits) > 0 ? `-${formatGBP(Number(r.credits))}` : '—'}</td>
+                            <td className={`px-4 py-3 text-right font-bold ${r.is_past ? '' : 'text-gray-900'}`}>{formatGBP(Number(r.net_due))}</td>
+                            <td className="px-4 py-3 whitespace-nowrap">{formatDayLabel(r.first_invoice)}{r.first_invoice !== r.last_invoice ? ` – ${formatDayLabel(r.last_invoice)}` : ''}</td>
+                            <td className="px-4 py-3 whitespace-nowrap">{r.loaded_up_to ? formatDateGB(r.loaded_up_to) : '—'}</td>
+                          </tr>
+                          {open && (
+                            ddDetail[key] ? ddDetail[key].map((d: any, i: number) => (
+                              <tr key={i} className="bg-gray-50 text-xs">
+                                <td className="pl-10 pr-4 py-2 text-gray-600 whitespace-nowrap" colSpan={2}>{d.store}</td>
+                                <td className="px-4 py-2 text-right text-gray-500" colSpan={1}>{d.details}</td>
+                                <td className="px-4 py-2 text-right text-gray-600">{formatGBP(Number(d.total))}</td>
+                                <td className="px-4 py-2 text-right text-gray-600">{Number(d.credit) > 0 ? `-${formatGBP(Number(d.credit))}` : '—'}</td>
+                                <td className="px-4 py-2 text-right font-semibold text-gray-800">{formatGBP(Number(d.net))}</td>
+                                <td className="px-4 py-2 text-gray-500" colSpan={2}>{d.credit_ref ? `credit ${d.credit_ref}` : ''}</td>
+                              </tr>
+                            )) : (
+                              <tr className="bg-gray-50 text-xs"><td className="pl-10 py-2 text-gray-400" colSpan={8}>Loading invoices…</td></tr>
+                            )
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* FORECAST */}
+              <div className="mb-6 bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
+                <div className="px-4 py-3 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-gray-500">Main account forecast</div>
+                  <button
+                    onClick={() => setForecastDaily(!forecastDaily)}
+                    className="text-xs font-medium text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-lg transition"
+                  >
+                    {forecastDaily ? 'Show by week' : 'Show day by day'}
+                  </button>
+                </div>
+                {forecastView.length === 0 ? (
+                  <div className="px-4 py-8 text-center text-gray-400 text-sm">Save your bank balance above to see the forecast.</div>
+                ) : (
+                  <table className="min-w-full divide-y divide-gray-200 text-sm">
+                    <thead className="bg-gray-50">
+                      <tr>
+                        <th className="px-4 py-3 text-left font-semibold text-gray-600">{forecastDaily ? 'Day' : 'Week'}</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Takings (inc VAT) from 3 days earlier reaching the bank">Takings banked</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600" title="VAT, wages, management fee and Holloway Road rent are paid from the second account, so they come off the takings">Set aside (2nd account)</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600">Co-op direct debit</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Cash-paid suppliers such as Euro Express, at their recent average">Cash suppliers</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600" title="Other supplier payments: uploaded invoices, then recent average once the uploads run out">Other suppliers</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600">Adjustments</th>
+                        <th className="px-4 py-3 text-right font-semibold text-gray-600">Closing balance</th>
+                        {!forecastDaily && <th className="px-4 py-3 text-right font-semibold text-gray-600">Lowest in week</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200 bg-white">
+                      {forecastView.map((w: any) => (
+                        <tr key={w.key} className={`hover:bg-gray-50 transition ${w.low < 0 ? 'bg-red-50/60' : ''}`}>
+                          <td className="px-4 py-3 font-medium text-gray-900 whitespace-nowrap">{w.label}{w.est ? ' ≈' : ''}</td>
+                          <td className="px-4 py-3 text-right text-gray-700">{formatGBP(w.takings)}</td>
+                          <td className="px-4 py-3 text-right text-gray-500">{w.setaside > 0 ? `-${formatGBP(w.setaside)}` : '—'}</td>
+                          <td className="px-4 py-3 text-right text-red-600">{w.dd > 0 ? `-${formatGBP(w.dd)}` : '—'}</td>
+                          <td className="px-4 py-3 text-right text-red-600">{w.cash > 0 ? `-${formatGBP(w.cash)}` : '—'}</td>
+                          <td className="px-4 py-3 text-right text-red-600">{w.other > 0 ? `-${formatGBP(w.other)}` : '—'}</td>
+                          <td className="px-4 py-3 text-right text-gray-700">{w.adj !== 0 ? formatGBP(w.adj) : '—'}</td>
+                          <td className={`px-4 py-3 text-right font-bold ${w.closing < 0 ? 'text-red-700' : 'text-gray-900'}`}>{formatGBP(w.closing)}</td>
+                          {!forecastDaily && <td className={`px-4 py-3 text-right ${w.low < 0 ? 'text-red-700 font-semibold' : 'text-gray-600'}`}>{formatGBP(w.low)}</td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                <p className="px-4 py-3 text-xs text-gray-400 border-t border-gray-100">
+                  ≈ marks a period that includes estimates (sales not yet recorded, or Co-op invoices and other supplier invoices not yet uploaded). Takings are
+                  taken to reach the bank 3 days after the sale, cash and card alike, using the same weekday&apos;s average over the last 8 weeks once actual sales run out.
+                  {forecastRows[0] && (
+                    <>
+                      {' '}Set aside each day for the second account: the VAT element of takings, wages {formatGBP(Number(forecastRows[0].setaside_wages))}, management fee {formatGBP(Number(forecastRows[0].setaside_mgmt))} and
+                      Holloway Road rent {formatGBP(Number(forecastRows[0].setaside_rent))} (a day&apos;s share of the latest invoice, spread over a 91-day quarter; wages are a daily average of the last 3 months).
+                    </>
+                  )}
+                  {' '}Co-op debits for invoices not yet issued use the median of the last 8 collections. This is an estimate to plan funds, not a bank statement.
+                </p>
+              </div>
+
+              {/* ADJUSTMENTS */}
+              <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                <h2 className="text-sm font-semibold text-gray-700 mb-1">One-off adjustments</h2>
+                <p className="text-xs text-gray-400 mb-3">Add anything the forecast cannot know about (a large payment, a refund, a transfer to or from the other account). They are included on their date.</p>
+                <div className="flex flex-wrap items-end gap-3 mb-3">
+                  <label className="text-xs font-medium text-gray-500">
+                    Date
+                    <input type="date" value={adjDate} onChange={(e) => setAdjDate(e.target.value)}
+                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                  </label>
+                  <label className="text-xs font-medium text-gray-500">
+                    Description
+                    <input type="text" value={adjDesc} onChange={(e) => setAdjDesc(e.target.value)}
+                      className="mt-1 block w-56 border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                  </label>
+                  <label className="text-xs font-medium text-gray-500">
+                    Direction
+                    <select value={adjDir} onChange={(e) => setAdjDir(e.target.value as 'out' | 'in')}
+                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900">
+                      <option value="out">Money out</option>
+                      <option value="in">Money in</option>
+                    </select>
+                  </label>
+                  <label className="text-xs font-medium text-gray-500">
+                    Amount (£)
+                    <input type="text" inputMode="decimal" value={adjAmt} onChange={(e) => setAdjAmt(e.target.value)} placeholder="0.00"
+                      className="mt-1 block w-32 border border-gray-300 rounded-lg px-3 py-2 text-sm text-right text-gray-900" />
+                  </label>
+                  <button onClick={addAdjustment}
+                    className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
+                    Add
+                  </button>
+                </div>
+                {adjRows.length > 0 && (
+                  <table className="min-w-full text-sm">
+                    <tbody className="divide-y divide-gray-100">
+                      {adjRows.map((a: any) => (
+                        <tr key={a.id}>
+                          <td className="py-2 pr-4 text-gray-700 whitespace-nowrap">{formatDateGB(a.adj_date)}</td>
+                          <td className="py-2 pr-4 text-gray-900">{a.description}</td>
+                          <td className={`py-2 pr-4 text-right font-semibold ${Number(a.amount) < 0 ? 'text-red-600' : 'text-green-700'}`}>{formatGBP(Number(a.amount))}</td>
+                          <td className="py-2 text-right"><button onClick={() => deleteAdjustment(a.id)} className="text-xs text-red-600 hover:text-red-800">Delete</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
               </div>
             </>
           )}
