@@ -2663,21 +2663,21 @@ export default function MobileFriendlyDashboard() {
           ) : (
             <>
               {/* DESKTOP: wages detail table */}
-              <div className="hidden md:block bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-200 text-sm">
+              <div className="hidden md:block w-full max-w-full bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
+                <table className="w-full divide-y divide-gray-200 text-xs lg:text-sm">
                   <thead className="bg-gray-50">
                     <tr>
-                      <th className="px-4 py-3.5 text-left font-semibold text-gray-600">Month</th>
-                      <th className="px-4 py-3.5 text-left font-semibold text-gray-600">Store</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Day Hrs</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Night Hrs</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Hol Hrs</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Total Hrs</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Wages</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">NI</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Pension</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Total Wage Cost</th>
-                      <th className="px-4 py-3.5 text-right font-semibold text-gray-600">Wage % of Turnover</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-left font-semibold text-gray-600">Month</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-left font-semibold text-gray-600">Store</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Day Hrs</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Night Hrs</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Hol Hrs</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Total Hrs</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Wages</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">NI</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Pension</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Total Wage Cost</th>
+                      <th className="px-2.5 lg:px-4 py-3.5 text-right font-semibold text-gray-600">Wage % of Turnover</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
@@ -2686,33 +2686,33 @@ export default function MobileFriendlyDashboard() {
                     )}
                     {wagesData.map((row, idx) => (
                       <tr key={idx} className="hover:bg-gray-50 transition">
-                        <td className="px-4 py-3 font-medium text-gray-900 whitespace-nowrap">{formatMonthLabel(row.month_start)}</td>
-                        <td className="px-4 py-3 text-gray-700 whitespace-nowrap">{row.branch_name}</td>
-                        <td className="px-4 py-3 text-right text-gray-700">{formatHours(row.day_hours)}</td>
-                        <td className="px-4 py-3 text-right text-gray-700">{formatHours(row.night_hours)}</td>
-                        <td className="px-4 py-3 text-right text-gray-700">{formatHours(row.hol_hours)}</td>
-                        <td className="px-4 py-3 text-right font-semibold text-gray-900">{formatHours(row.total_hours)}</td>
-                        <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.wages_cost)}</td>
-                        <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.ni_cost)}</td>
-                        <td className="px-4 py-3 text-right text-red-600">{formatGBP(row.pension_cost)}</td>
-                        <td className="px-4 py-3 text-right font-bold text-red-700">{formatGBP(row.total_wage_cost)}</td>
-                        <td className="px-4 py-3 text-right font-bold text-gray-900">{formatPct(row.wage_pct_of_turnover)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 font-medium text-gray-900 whitespace-nowrap">{formatMonthLabel(row.month_start)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-gray-700 whitespace-nowrap">{row.branch_name}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-700">{formatHours(row.day_hours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-700">{formatHours(row.night_hours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-700">{formatHours(row.hol_hours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right font-semibold text-gray-900">{formatHours(row.total_hours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-600">{formatGBP(row.wages_cost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-600">{formatGBP(row.ni_cost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-600">{formatGBP(row.pension_cost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right font-bold text-red-700">{formatGBP(row.total_wage_cost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right font-bold text-gray-900">{formatPct(row.wage_pct_of_turnover)}</td>
                       </tr>
                     ))}
                   </tbody>
                   {wagesData.length > 0 && (
                     <tfoot>
                       <tr className="bg-gray-50 border-t-2 border-gray-200 font-bold">
-                        <td className="px-4 py-3 text-gray-900" colSpan={2}>Total{branchId === 'all' ? ' (All Branches)' : ''}</td>
-                        <td className="px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.dayHours)}</td>
-                        <td className="px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.nightHours)}</td>
-                        <td className="px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.holHours)}</td>
-                        <td className="px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.totalHours)}</td>
-                        <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.wagesCost)}</td>
-                        <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.niCost)}</td>
-                        <td className="px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.pensionCost)}</td>
-                        <td className="px-4 py-3 text-right text-red-800">{formatGBP(wagesTotals.totalWageCost)}</td>
-                        <td className="px-4 py-3 text-right text-gray-900">{wagesTotals.turnover > 0 ? formatPct((wagesTotals.totalWageCost / wagesTotals.turnover) * 100) : '—'}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-gray-900" colSpan={2}>Total{branchId === 'all' ? ' (All Branches)' : ''}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.dayHours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.nightHours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.holHours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-900">{formatHours(wagesTotals.totalHours)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.wagesCost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.niCost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-700">{formatGBP(wagesTotals.pensionCost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-red-800">{formatGBP(wagesTotals.totalWageCost)}</td>
+                        <td className="px-2.5 lg:px-4 py-3 text-right text-gray-900">{wagesTotals.turnover > 0 ? formatPct((wagesTotals.totalWageCost / wagesTotals.turnover) * 100) : '—'}</td>
                       </tr>
                     </tfoot>
                   )}
