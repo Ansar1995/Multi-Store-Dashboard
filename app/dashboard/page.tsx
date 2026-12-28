@@ -568,6 +568,8 @@ export default function MobileFriendlyDashboard() {
   const [balInput, setBalInput] = useState('');
   const [balDate, setBalDate] = useState<string>(todayStr());
   const [balNote, setBalNote] = useState('');
+  const [sasSaved, setSasSaved] = useState<any | null>(null);
+  const [sasInput, setSasInput] = useState('');
   const [adjRows, setAdjRows] = useState<any[]>([]);
   const [adjDate, setAdjDate] = useState<string>(todayStr());
   const [adjDesc, setAdjDesc] = useState('');
@@ -940,18 +942,20 @@ export default function MobileFriendlyDashboard() {
   async function loadCash() {
     setCashLoading(true);
     setCashError(null);
-    const [sch, fc, bal, adj] = await Promise.all([
+    const [sch, fc, bal, adj, sas] = await Promise.all([
       supabase.rpc('get_direct_debit_schedule'),
       supabase.rpc('get_main_account_forecast', { p_days: 56 }),
       supabase.from('bank_balance').select('*').order('as_at', { ascending: false }).order('id', { ascending: false }).limit(1),
       supabase.from('cash_adjustments').select('*').order('adj_date', { ascending: true }),
+      supabase.from('second_account_setaside').select('*').order('id', { ascending: false }).limit(1),
     ]);
-    const err = sch.error || fc.error || bal.error || adj.error;
+    const err = sch.error || fc.error || bal.error || adj.error || sas.error;
     if (err) setCashError(err.message);
     setDdSchedule(sch.data || []);
     setForecastRows(fc.data || []);
     setBankBal(bal.data && bal.data.length ? bal.data[0] : null);
     setAdjRows(adj.data || []);
+    setSasSaved(sas.data && sas.data.length ? sas.data[0] : null);
     setDdDetail({});
     setDdExpanded({});
     setCashLoading(false);
@@ -975,6 +979,22 @@ export default function MobileFriendlyDashboard() {
     setCashMsg('Balance saved.');
     setBalInput('');
     setBalNote('');
+    await loadCash();
+  }
+
+  async function saveSetAside(clear: boolean) {
+    if (clear) {
+      const { error } = await supabase.from('second_account_setaside').delete().gt('id', 0);
+      if (error) { setCashMsg(`Failed: ${error.message}`); return; }
+      setCashMsg('Back to the automatic estimate.');
+    } else {
+      const v = parseFloat(String(sasInput).replace(/[£,\s]/g, ''));
+      if (Number.isNaN(v) || v < 0) { setCashMsg('Enter the weekly amount as a number.'); return; }
+      const { error } = await supabase.from('second_account_setaside').insert({ weekly_amount: v });
+      if (error) { setCashMsg(`Failed to save: ${error.message}`); return; }
+      setCashMsg('Weekly set-aside saved.');
+      setSasInput('');
+    }
     await loadCash();
   }
 
@@ -1316,11 +1336,19 @@ export default function MobileFriendlyDashboard() {
     return ddSchedule.filter((r: any) => r.collection_date >= t);
   }, [ddSchedule]);
 
+  // Automatic estimate of what the second account needs per week (next 7 days of the forecast)
+  const sasSuggested = useMemo(() => {
+    const rows = forecastRows.slice(0, 7);
+    if (rows.length === 0) return null;
+    const sum = (k: string) => rows.reduce((a: number, r: any) => a + Number(r[k]), 0) * (7 / rows.length);
+    return { vat: sum('setaside_vat'), wages: sum('setaside_wages'), mgmt: sum('setaside_mgmt'), rent: sum('setaside_rent') };
+  }, [forecastRows]);
+
   // Cash forecast shaped for the table: weekly blocks of 7 days, or day by day
   const forecastView = useMemo(() => {
     const shape = (key: string, label: string, r: any) => ({
       key, label,
-      takings: Number(r.takings_gross), setaside: Number(r.setaside_vat) + Number(r.setaside_wages) + Number(r.setaside_mgmt) + Number(r.setaside_rent),
+      takings: Number(r.takings_gross), setaside: Number(r.takings_gross) - Number(r.main_in),
       mainIn: Number(r.main_in), dd: Number(r.dd_out), cash: Number(r.cash_suppliers), other: Number(r.other_suppliers),
       adj: Number(r.adjustments), closing: Number(r.closing_balance), low: Number(r.closing_balance),
       est: !!(r.takings_est || r.dd_est || r.other_est),
@@ -3123,6 +3151,39 @@ export default function MobileFriendlyDashboard() {
                 </table>
               </div>
 
+              {/* SECOND ACCOUNT SET-ASIDE */}
+              <div className="mb-4 bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                <h2 className="text-sm font-semibold text-gray-700 mb-1">Set aside for the second account</h2>
+                <p className="text-xs text-gray-500 mb-2">
+                  The second account pays: <b>net VAT due</b>, <b>total wages</b> (wages, PAYE/NI and pension), the <b>management fee</b> and the <b>Holloway Road rent</b>.
+                  Enter how much of each week&apos;s takings you move across to cover these. It is taken off the takings before they reach the main account, spread evenly over 7 days.
+                </p>
+                {sasSuggested && (
+                  <p className="text-xs text-gray-400 mb-3">
+                    Automatic estimate if you leave this blank: {formatGBP(sasSuggested.vat + sasSuggested.wages + sasSuggested.mgmt + sasSuggested.rent)} a week
+                    (net VAT {formatGBP(sasSuggested.vat)}, wages {formatGBP(sasSuggested.wages)}, management fee {formatGBP(sasSuggested.mgmt)}, Holloway Road rent {formatGBP(sasSuggested.rent)}).
+                  </p>
+                )}
+                <div className="flex flex-wrap items-end gap-3">
+                  <label className="text-xs font-medium text-gray-500">
+                    Weekly amount (£)
+                    <input type="text" inputMode="decimal" value={sasInput} onChange={(e) => setSasInput(e.target.value)}
+                      placeholder={sasSaved ? String(Number(sasSaved.weekly_amount)) : sasSuggested ? String(Math.round(sasSuggested.vat + sasSuggested.wages + sasSuggested.mgmt + sasSuggested.rent)) : '0'}
+                      className="mt-1 block w-36 border border-gray-300 rounded-lg px-3 py-2 text-sm text-right text-gray-900" />
+                  </label>
+                  <button onClick={() => saveSetAside(false)}
+                    className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
+                    💾 Save
+                  </button>
+                  {sasSaved && (
+                    <button onClick={() => saveSetAside(true)} className="text-xs text-gray-500 hover:text-gray-800 underline pb-3">Use automatic estimate</button>
+                  )}
+                </div>
+                <p className="mt-2 text-xs text-gray-500">
+                  {sasSaved ? `Using your figure: ${formatGBP(Number(sasSaved.weekly_amount))} a week.` : 'Using the automatic estimate.'}
+                </p>
+              </div>
+
               {/* FORECAST */}
               <div className="mb-6 bg-white rounded-xl border border-gray-200 shadow-sm overflow-x-auto">
                 <div className="px-4 py-3 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2">
@@ -3173,8 +3234,7 @@ export default function MobileFriendlyDashboard() {
                   taken to reach the bank 3 days after the sale, cash and card alike, using the same weekday&apos;s average over the last 8 weeks once actual sales run out.
                   {forecastRows[0] && (
                     <>
-                      {' '}Set aside each day for the second account: net VAT due (output VAT on takings less input VAT on purchases, 91-day average; currently {formatGBP(Number(forecastRows[0].setaside_vat))} on the first day), wages {formatGBP(Number(forecastRows[0].setaside_wages))}, management fee {formatGBP(Number(forecastRows[0].setaside_mgmt))} and
-                      Holloway Road rent {formatGBP(Number(forecastRows[0].setaside_rent))} (a day&apos;s share of the latest invoice, spread over a 91-day quarter; wages are a daily average of the last 3 months).
+                      {' '}The set-aside column is the weekly amount above (or the automatic estimate), spread over 7 days, for VAT, wages, management fee and Holloway Road rent paid from the second account.
                     </>
                   )}
                   {' '}Co-op debits for invoices not yet issued use the median of the last 8 collections. This is an estimate to plan funds, not a bank statement.
