@@ -26,6 +26,16 @@ const INCLUDE_OTHER_INCOME_KEY = 'msd_include_other_income';
 // saved (by switching it off in Settings) turns it off.
 const INCLUDE_STOCK_KEY = 'msd_include_stock_margin';
 
+const TAB_GROUPS: { id: string; label: string; tabs: [Tab, string][] }[] = [
+  { id: 'trading', label: '📈 Trading', tabs: [['overview', '📈 Overview'], ['projections', '🔮 Projections'], ['wages', '🧾 Wages & Hours'], ['budget', '🎯 Hours Budget']] },
+  { id: 'stock', label: '📦 Stock', tabs: [['stock', '📦 Stock Value'], ['suppliers', '🚚 Suppliers']] },
+  { id: 'money', label: '💷 Money', tabs: [['tree', '🌳 Cost Tree'], ['other_income', '💰 Other Income'], ['cash', '💷 Cash Due'], ['vat_return', '🧮 VAT Return']] },
+];
+
+// Thresholds for the "needs attention" strip (last complete Mon-Sun week).
+const ATTN_SALES_VAR_PCT = -10;   // sales this far below projection
+const ATTN_GP_VAR_PTS = -1.5;     // gross profit % this many points below projection
+
 type Tab = 'overview' | 'wages' | 'budget' | 'suppliers' | 'tree' | 'projections' | 'other_income' | 'vat_return' | 'stock' | 'cash';
 
 // EPOS stock departments, in the order they appear on the EPOS stock report.
@@ -569,6 +579,9 @@ export default function MobileFriendlyDashboard() {
   const [balDate, setBalDate] = useState<string>(todayStr());
   const [balNote, setBalNote] = useState('');
   const [sasSaved, setSasSaved] = useState<any | null>(null);
+  // Needs-attention strip
+  const [attn, setAttn] = useState<any | null>(null);
+  const [attnOpen, setAttnOpen] = useState(false);
   const [sasInput, setSasInput] = useState('');
   const [adjRows, setAdjRows] = useState<any[]>([]);
   const [adjDate, setAdjDate] = useState<string>(todayStr());
@@ -938,6 +951,39 @@ export default function MobileFriendlyDashboard() {
     }
     setStockLoading(false);
   }
+
+  async function loadAttention() {
+    const fmt = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    const d = new Date();
+    d.setDate(d.getDate() - ((d.getDay() + 6) % 7) - 7);
+    const wkStart = fmt(d);
+    d.setDate(d.getDate() + 6);
+    const wkEnd = fmt(d);
+    const calls: any[] = [
+      supabase.rpc('get_data_freshness'),
+      supabase.rpc('get_projections_report', { start_date: wkStart, end_date: wkEnd, branch_id_param: null, include_stock_param: false }),
+    ];
+    if (auth.isFullAccess) calls.push(supabase.rpc('get_main_account_forecast', { p_days: 28 }));
+    try {
+      const [fr, pr, fc] = await Promise.all(calls);
+      const f = fr && fr.data && fr.data[0] ? fr.data[0] : null;
+      setAttn({
+        sales: f ? f.last_sales : null,
+        costs: f ? f.last_costs : null,
+        proj: pr && pr.data ? pr.data : [],
+        wkStart, wkEnd,
+        fc: fc && fc.data ? fc.data : [],
+      });
+    } catch {
+      setAttn(null);
+    }
+  }
+
+  useEffect(() => {
+    if (auth.loading || !auth.userId) return;
+    loadAttention();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.loading, auth.userId, auth.isFullAccess]);
 
   async function loadCash() {
     setCashLoading(true);
@@ -1410,6 +1456,34 @@ export default function MobileFriendlyDashboard() {
   const formatDateGB = (iso: string) =>
     new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
+  // Items for the needs-attention strip
+  const attnItems = useMemo(() => {
+    const items: { level: 'red' | 'amber' | 'info'; text: string }[] = [];
+    if (!attn) return items;
+    const daysAgo = (ds: string) => Math.round((new Date(todayStr()).getTime() - new Date(ds).getTime()) / 86400000);
+    if (attn.fc && attn.fc.length) {
+      const short = attn.fc.find((r: any) => Number(r.closing_balance) < 0);
+      if (short) items.push({ level: 'red', text: `Main account is forecast to go overdrawn from ${formatDayLabel(short.fday)} (${formatGBP(Number(short.closing_balance))}).` });
+      const dd = attn.fc.find((r: any) => Number(r.dd_out) > 0);
+      if (dd) items.push({ level: 'info', text: `Next Co-op direct debit: ${formatGBP(Number(dd.dd_out))} on ${formatDayLabel(dd.fday)}${dd.dd_est ? ' (estimate)' : ''}.` });
+    }
+    if (attn.sales && daysAgo(attn.sales) > 2) items.push({ level: 'amber', text: `Sales only loaded to ${formatDateGB(attn.sales)}.` });
+    if (attn.costs && daysAgo(attn.costs) > 5) items.push({ level: 'amber', text: `Costs only loaded to ${formatDateGB(attn.costs)}, so recent margins may be overstated.` });
+    const costsCoverWeek = !!attn.costs && attn.costs >= attn.wkEnd;
+    const flagged: string[] = [];
+    for (const r of attn.proj || []) {
+      if (!(Number(r.projected_turnover) > 0)) continue;
+      const bits: string[] = [];
+      if (r.sales_variance_pct != null && Number(r.sales_variance_pct) <= ATTN_SALES_VAR_PCT) bits.push(`sales ${r.sales_variance_pct}% vs projection`);
+      if (costsCoverWeek && r.gp_variance_pct != null && Number(r.gp_variance_pct) <= ATTN_GP_VAR_PTS) bits.push(`gross profit ${r.gp_variance_pct} pts vs projection`);
+      if (bits.length) flagged.push(`${r.branch_name}: ${bits.join(', ')}`);
+    }
+    flagged.slice(0, 6).forEach((t) => items.push({ level: 'amber', text: `${t} (week ${formatDayLabel(attn.wkStart)} – ${formatDayLabel(attn.wkEnd)})` }));
+    if (flagged.length > 6) items.push({ level: 'amber', text: `+${flagged.length - 6} more stores behind projection last week.` });
+    return items;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attn]);
+
   // One snapshot = one store's count on one date, totalled across departments,
   // with the departments kept as `items` and the cost change vs that store's
   // previous count.
@@ -1676,7 +1750,7 @@ export default function MobileFriendlyDashboard() {
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-slate-100 to-gray-100 text-gray-800">
-      <div className="sticky top-0 z-10 bg-gradient-to-b from-slate-100/95 to-slate-100/80 backdrop-blur-sm pt-4 sm:pt-6 pb-2">
+      <div className="sm:sticky sm:top-0 z-10 bg-gradient-to-b from-slate-100/95 to-slate-100/80 backdrop-blur-sm pt-4 sm:pt-6 pb-2">
         <div className="px-4 sm:px-6 max-w-6xl mx-auto">
           {/* HEADER SECTION */}
           <div className="flex items-center justify-end gap-3 mb-1 text-xs text-gray-500">
@@ -1698,43 +1772,86 @@ export default function MobileFriendlyDashboard() {
             </div>
           </div>
 
-          {/* 🗂️ TABS */}
-          <div className="flex gap-1 bg-white p-1 rounded-xl border border-gray-200 shadow-sm w-full sm:w-fit overflow-x-auto">
-            {([
-              ['overview', '📈 Overview'],
-              ['projections', '🔮 Projections'],
-              ['wages', '🧾 Wages & Hours'],
-              ['stock', '📦 Stock Value'],
-              ['budget', '🎯 Hours Budget'],
-              ['suppliers', '🚚 Suppliers'],
-              ['tree', '🌳 Cost Tree'],
-              ['other_income', '💰 Other Income'],
-              ['cash', '💷 Cash Due'],
-              ['vat_return', '🧮 VAT Return'],
-            ] as [Tab, string][]).filter(([key]) => key !== 'cash' || auth.isFullAccess).map(([key, label]) => (
-              <button
-                key={key}
-                onClick={() => setTab(key)}
-                className={`whitespace-nowrap px-4 py-2 rounded-lg text-sm font-medium transition ${
-                  tab === key ? 'bg-blue-600 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-100'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-            <button
-              onClick={() => setShowSettings(!showSettings)}
-              className={`whitespace-nowrap px-4 py-2 rounded-lg text-sm font-medium transition ${
-                showSettings ? 'bg-blue-600 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-100'
-              }`}
-            >
-              ⚙️ Settings
-            </button>
-          </div>
+          {/* 🗂️ TABS: three groups, then the tabs inside the open group */}
+          {(() => {
+            const visible = (g: typeof TAB_GROUPS[number]) => g.tabs.filter(([key]) => key !== 'cash' || auth.isFullAccess);
+            const activeGroup = TAB_GROUPS.find((g) => g.tabs.some(([key]) => key === tab)) || TAB_GROUPS[0];
+            return (
+              <div className="space-y-2">
+                <div className="flex gap-1 bg-white p-1 rounded-xl border border-gray-200 shadow-sm w-full sm:w-fit">
+                  {TAB_GROUPS.map((g) => (
+                    <button
+                      key={g.id}
+                      onClick={() => { if (g.id !== activeGroup.id) setTab(visible(g)[0][0]); }}
+                      className={`flex-1 sm:flex-none whitespace-nowrap px-3 sm:px-5 py-2.5 sm:py-2 rounded-lg text-sm font-semibold transition ${
+                        activeGroup.id === g.id ? 'bg-blue-600 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-100'
+                      }`}
+                    >
+                      {g.label}
+                    </button>
+                  ))}
+                  <button
+                    onClick={() => setShowSettings(!showSettings)}
+                    aria-label="Settings"
+                    className={`whitespace-nowrap px-3 sm:px-4 py-2.5 sm:py-2 rounded-lg text-sm font-medium transition ${
+                      showSettings ? 'bg-blue-600 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    ⚙️<span className="hidden sm:inline"> Settings</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {visible(activeGroup).map(([key, label]) => (
+                    <button
+                      key={key}
+                      onClick={() => setTab(key)}
+                      className={`whitespace-nowrap px-3.5 py-2 rounded-full text-sm font-medium border transition ${
+                        tab === key ? 'bg-blue-50 border-blue-300 text-blue-700' : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 
       <div className="p-4 sm:p-6 pt-2 max-w-6xl mx-auto">
+
+      {/* 🔔 NEEDS ATTENTION */}
+      {attn && (() => {
+        const warn = attnItems.filter((i) => i.level !== 'info');
+        const hasRed = attnItems.some((i) => i.level === 'red');
+        const tone = hasRed ? 'bg-red-50 border-red-200 text-red-800' : warn.length ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-green-50 border-green-200 text-green-800';
+        return (
+          <div className={`mb-4 rounded-xl border shadow-sm ${tone}`}>
+            <button onClick={() => setAttnOpen(!attnOpen)} className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left" aria-expanded={attnOpen}>
+              <span className="text-sm font-semibold">
+                {warn.length ? `${hasRed ? '🚨' : '⚠️'} ${warn.length} ${warn.length === 1 ? 'thing needs' : 'things need'} attention` : '✅ Nothing needs attention'}
+              </span>
+              <span className="text-xs shrink-0">{attnOpen ? 'Hide ▴' : 'Details ▾'}</span>
+            </button>
+            {attnOpen && (
+              <div className="px-4 pb-3 space-y-1.5 text-sm">
+                {attnItems.map((i, idx) => (
+                  <div key={idx} className="flex gap-2">
+                    <span>{i.level === 'red' ? '🔴' : i.level === 'amber' ? '🟠' : 'ℹ️'}</span>
+                    <span>{i.text}</span>
+                  </div>
+                ))}
+                <div className="text-xs opacity-70 pt-1">
+                  {attn.sales ? `Sales loaded to ${formatDateGB(attn.sales)}` : ''}{attn.sales && attn.costs ? ' · ' : ''}{attn.costs ? `Costs loaded to ${formatDateGB(attn.costs)}` : ''}
+                  {' · '}Store checks use last week, flagged at {ATTN_SALES_VAR_PCT}% sales or {ATTN_GP_VAR_PTS} pts gross profit below projection.
+                  <button onClick={loadAttention} className="ml-2 underline">Refresh</button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ⚙️ SETTINGS PANEL: change the Start Date the dashboard opens with */}
       {showSettings && (
@@ -1857,7 +1974,7 @@ export default function MobileFriendlyDashboard() {
       <div className={`grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4 bg-white p-4 rounded-xl border border-gray-200 shadow-sm ${tab === 'cash' ? 'hidden' : ''}`}>
         <div>
           <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">Store Filter</label>
-          <select value={branchId} onChange={(e) => setBranchId(e.target.value)} className="w-full rounded-lg border-gray-300 p-2 text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none">
+          <select value={branchId} onChange={(e) => setBranchId(e.target.value)} className="w-full rounded-lg border-gray-300 p-2 text-base sm:text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none">
             <option value="all">All Branches Combined</option>
             {branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
           </select>
@@ -1893,7 +2010,7 @@ export default function MobileFriendlyDashboard() {
                   onChange={(e) => setStartDate(e.target.value)}
                   max={endDate}
                   aria-label="Start Date"
-                  className="flex-1 min-w-0 p-2 text-sm border-0 focus:ring-0 focus:outline-none bg-transparent"
+                  className="flex-1 min-w-0 p-2 text-base sm:text-sm border-0 focus:ring-0 focus:outline-none bg-transparent"
                 />
                 <span className="px-2 text-gray-400 text-sm select-none">to</span>
                 <input
@@ -1902,7 +2019,7 @@ export default function MobileFriendlyDashboard() {
                   onChange={(e) => setEndDate(e.target.value)}
                   min={startDate}
                   aria-label="End Date"
-                  className="flex-1 min-w-0 p-2 text-sm border-0 focus:ring-0 focus:outline-none bg-transparent"
+                  className="flex-1 min-w-0 p-2 text-base sm:text-sm border-0 focus:ring-0 focus:outline-none bg-transparent"
                 />
               </div>
             ) : null}
@@ -1916,7 +2033,7 @@ export default function MobileFriendlyDashboard() {
                 <select
                   value={reportQuarter}
                   onChange={(e) => applyQuarterToRange(e.target.value)}
-                  className="w-full rounded-lg border-gray-300 p-2 text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  className="w-full rounded-lg border-gray-300 p-2 text-base sm:text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 >
                   <optgroup label="Year">
                     {yearOptions.map(q => <option key={q.value} value={q.value}>{q.label}</option>)}
@@ -1937,7 +2054,7 @@ export default function MobileFriendlyDashboard() {
         ) : (
           <div className="sm:col-span-2">
             <label className="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">Quarter</label>
-            <select value={budgetQuarter} onChange={(e) => setBudgetQuarter(e.target.value)} className="w-full rounded-lg border-gray-300 p-2 text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none">
+            <select value={budgetQuarter} onChange={(e) => setBudgetQuarter(e.target.value)} className="w-full rounded-lg border-gray-300 p-2 text-base sm:text-sm border focus:ring-2 focus:ring-blue-500 focus:outline-none">
               {quarterOptions.map(q => <option key={q.value} value={q.value}>{q.label}</option>)}
             </select>
           </div>
@@ -3070,23 +3187,23 @@ export default function MobileFriendlyDashboard() {
                   {' '}Update it whenever you like; the latest one saved is used.
                 </p>
                 <div className="flex flex-wrap items-end gap-3">
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Balance (£)
                     <input type="text" inputMode="decimal" value={balInput} onChange={(e) => setBalInput(e.target.value)} placeholder="0.00"
-                      className="mt-1 block w-36 border border-gray-300 rounded-lg px-3 py-2 text-sm text-right text-gray-900" />
+                      className="mt-1 block w-full sm:w-36 border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-right text-gray-900" />
                   </label>
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     As at
                     <input type="date" value={balDate} onChange={(e) => setBalDate(e.target.value)}
-                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-gray-900" />
                   </label>
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Note (optional)
                     <input type="text" value={balNote} onChange={(e) => setBalNote(e.target.value)}
-                      className="mt-1 block w-48 border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                      className="mt-1 block w-full sm:w-48 border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-gray-900" />
                   </label>
                   <button onClick={saveBalance}
-                    className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
+                    className="w-full sm:w-auto inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
                     💾 Save balance
                   </button>
                 </div>
@@ -3098,7 +3215,36 @@ export default function MobileFriendlyDashboard() {
                 <div className="px-4 py-3 border-b border-gray-100 text-xs font-semibold uppercase tracking-wider text-gray-500">
                   Direct debits <span className="normal-case font-normal text-gray-400">(click a row to see the invoices by store)</span>
                 </div>
-                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                <div className="md:hidden divide-y divide-gray-100">
+                  {ddSchedule.length === 0 && <div className="px-4 py-8 text-center text-gray-400 text-sm">No direct debit invoices found.</div>}
+                  {ddSchedule.map((r: any) => {
+                    const key = `${r.collection_date}|${r.supplier}`;
+                    const open = !!ddExpanded[key];
+                    return (
+                      <div key={key} className={`px-4 py-3 cursor-pointer ${r.is_past ? 'text-gray-400' : ''}`} onClick={() => toggleDdDetail(r.collection_date, r.supplier)}>
+                        <div className="flex items-baseline justify-between gap-3">
+                          <span className={`font-semibold ${r.is_past ? '' : 'text-gray-900'}`}>{open ? '▾' : '▸'} {formatDayLabel(r.collection_date)}{r.is_past ? ' (taken)' : ''}</span>
+                          <span className={`text-base font-bold ${r.is_past ? '' : 'text-gray-900'}`}>{formatGBP(Number(r.net_due))}</span>
+                        </div>
+                        <div className="text-xs mt-1 text-gray-500">
+                          {r.supplier} · {r.invoice_count} invoices dated {formatDayLabel(r.first_invoice)}{r.first_invoice !== r.last_invoice ? ` – ${formatDayLabel(r.last_invoice)}` : ''}
+                          {Number(r.credits) > 0 && ` · after ${formatGBP(Number(r.credits))} credit`}
+                        </div>
+                        {open && (
+                          <div className="mt-2 space-y-1">
+                            {ddDetail[key] ? ddDetail[key].map((d: any, i: number) => (
+                              <div key={i} className="flex items-baseline justify-between gap-3 text-xs bg-gray-50 rounded px-2 py-1.5 text-gray-700">
+                                <span>{d.store} <span className="text-gray-400">{d.details}</span></span>
+                                <span className="font-semibold shrink-0">{formatGBP(Number(d.net))}</span>
+                              </div>
+                            )) : <div className="text-xs text-gray-400">Loading invoices…</div>}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <table className="hidden md:table min-w-full divide-y divide-gray-200 text-sm">
                   <thead className="bg-gray-50">
                     <tr>
                       <th className="px-4 py-3 text-left font-semibold text-gray-600">Collection</th>
@@ -3165,14 +3311,14 @@ export default function MobileFriendlyDashboard() {
                   </p>
                 )}
                 <div className="flex flex-wrap items-end gap-3">
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Weekly amount (£)
                     <input type="text" inputMode="decimal" value={sasInput} onChange={(e) => setSasInput(e.target.value)}
                       placeholder={sasSaved ? String(Number(sasSaved.weekly_amount)) : sasSuggested ? String(Math.round(sasSuggested.vat + sasSuggested.wages + sasSuggested.mgmt + sasSuggested.rent)) : '0'}
-                      className="mt-1 block w-36 border border-gray-300 rounded-lg px-3 py-2 text-sm text-right text-gray-900" />
+                      className="mt-1 block w-full sm:w-36 border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-right text-gray-900" />
                   </label>
                   <button onClick={() => saveSetAside(false)}
-                    className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
+                    className="w-full sm:w-auto inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
                     💾 Save
                   </button>
                   {sasSaved && (
@@ -3198,7 +3344,38 @@ export default function MobileFriendlyDashboard() {
                 {forecastView.length === 0 ? (
                   <div className="px-4 py-8 text-center text-gray-400 text-sm">Save your bank balance above to see the forecast.</div>
                 ) : (
-                  <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <>
+                  <div className="md:hidden divide-y divide-gray-100">
+                    {forecastView.map((w: any) => (
+                      <div key={w.key} className={`px-4 py-3 ${w.low < 0 ? 'bg-red-50/60' : ''}`}>
+                        <div className="flex items-baseline justify-between gap-3">
+                          <span className="font-semibold text-gray-900">{w.label}{w.est ? ' ≈' : ''}</span>
+                          <span className={`text-base font-bold ${w.closing < 0 ? 'text-red-700' : 'text-gray-900'}`}>{formatGBP(w.closing)}</span>
+                        </div>
+                        <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                          {([
+                            ['Takings banked', w.takings, 'text-gray-700', ''],
+                            ['Set aside (2nd acct)', w.setaside, 'text-gray-500', '-'],
+                            ['Co-op direct debit', w.dd, 'text-red-600', '-'],
+                            ['Cash suppliers', w.cash, 'text-red-600', '-'],
+                            ['Other suppliers', w.other, 'text-red-600', '-'],
+                          ] as [string, number, string, string][]).map(([lbl, v, cls, sign]) => (
+                            <div key={lbl} className="flex justify-between gap-2">
+                              <span className="text-gray-400">{lbl}</span>
+                              <span className={`font-medium ${cls}`}>{v > 0 ? `${sign}${formatGBP(v)}` : '—'}</span>
+                            </div>
+                          ))}
+                          {w.adj !== 0 && (
+                            <div className="flex justify-between gap-2"><span className="text-gray-400">Adjustments</span><span className="font-medium text-gray-700">{formatGBP(w.adj)}</span></div>
+                          )}
+                          {!forecastDaily && (
+                            <div className="flex justify-between gap-2"><span className="text-gray-400">Lowest in week</span><span className={`font-medium ${w.low < 0 ? 'text-red-700' : 'text-gray-600'}`}>{formatGBP(w.low)}</span></div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <table className="hidden md:table min-w-full divide-y divide-gray-200 text-sm">
                     <thead className="bg-gray-50">
                       <tr>
                         <th className="px-4 py-3 text-left font-semibold text-gray-600">{forecastDaily ? 'Day' : 'Week'}</th>
@@ -3228,6 +3405,7 @@ export default function MobileFriendlyDashboard() {
                       ))}
                     </tbody>
                   </table>
+                  </>
                 )}
                 <p className="px-4 py-3 text-xs text-gray-400 border-t border-gray-100">
                   ≈ marks a period that includes estimates (sales not yet recorded, or Co-op invoices and other supplier invoices not yet uploaded). Takings are
@@ -3246,31 +3424,31 @@ export default function MobileFriendlyDashboard() {
                 <h2 className="text-sm font-semibold text-gray-700 mb-1">One-off adjustments</h2>
                 <p className="text-xs text-gray-400 mb-3">Add anything the forecast cannot know about (a large payment, a refund, a transfer to or from the other account). They are included on their date.</p>
                 <div className="flex flex-wrap items-end gap-3 mb-3">
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Date
                     <input type="date" value={adjDate} onChange={(e) => setAdjDate(e.target.value)}
-                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-gray-900" />
                   </label>
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Description
                     <input type="text" value={adjDesc} onChange={(e) => setAdjDesc(e.target.value)}
-                      className="mt-1 block w-56 border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900" />
+                      className="mt-1 block w-full sm:w-56 border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-gray-900" />
                   </label>
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Direction
                     <select value={adjDir} onChange={(e) => setAdjDir(e.target.value as 'out' | 'in')}
-                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-sm text-gray-900">
+                      className="mt-1 block border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-gray-900">
                       <option value="out">Money out</option>
                       <option value="in">Money in</option>
                     </select>
                   </label>
-                  <label className="text-xs font-medium text-gray-500">
+                  <label className="w-full sm:w-auto text-xs font-medium text-gray-500">
                     Amount (£)
                     <input type="text" inputMode="decimal" value={adjAmt} onChange={(e) => setAdjAmt(e.target.value)} placeholder="0.00"
-                      className="mt-1 block w-32 border border-gray-300 rounded-lg px-3 py-2 text-sm text-right text-gray-900" />
+                      className="mt-1 block w-full sm:w-32 border border-gray-300 rounded-lg px-3 py-2 text-base sm:text-sm text-right text-gray-900" />
                   </label>
                   <button onClick={addAdjustment}
-                    className="inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
+                    className="w-full sm:w-auto inline-flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm py-2.5 px-4 rounded-lg shadow-sm transition">
                     Add
                   </button>
                 </div>
